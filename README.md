@@ -1,0 +1,129 @@
+# LaneTag Hub for Klipper
+
+The Klipper side of [LaneTag Hub](https://github.com/DIEHARDave/lanetag-hub):
+two to four Flashforge IFS units (AD5X filament systems) as one IFS with 8,
+12 or 16 lanes, on any Klipper printer. It also works for **one IFS without a
+hub**.
+
+- **`ifs.py`**, the IFS driver: Kiln OS's IFS module (`IFS_LOAD`, `IFS_SWAP`,
+  `IFS_TUNE`, `T0`-`T15`, ...), from the fork branch that takes more than four
+  channels and a Klipper filament sensor as its toolhead sensor.
+- **`AFC_IFS.py`**, the IFS as a unit of
+  [AFC](https://github.com/AFCProject/AFC-Klipper-Add-On), for AFC's panels,
+  tool changes, spool tracking and runout. AFC has no IFS unit of its own
+  yet; the same file is in zmod_afc_full and KILN_AFC.
+- **`install.sh`**, which sets it up, runs AFC's own installer when you want
+  AFC, and finds the hub on USB by itself.
+
+> **Status:** tried on a FLSun T1 (upstream Klipper, Python 3.13) with a hub
+> on USB and two IFS units, AFC on top: 8 lanes in AFC and HelixScreen, the
+> toolhead sensor read through `ifs.py`, a lane's load distance measured
+> (`IFS_TUNE_LOAD`). No print yet. Installed by hand there; the installer
+> itself is tested on fake Klipper trees.
+
+## Zmod and Kiln OS
+
+Not needed there: their own plugins carry the same driver and AFC unit,
+made for each system. Run `install.sh` on one of them anyway and it offers
+to set that plugin up instead, then says what it did:
+
+| System | Plugin it sets up |
+|---|---|
+| Zmod (AD5X, Creator 5) | [zmod_afc_full](https://github.com/DIEHARDave/zmod_afc_full) (update entry, `ENABLE_PLUGIN`; reboot afterwards) |
+| Kiln OS | [KILN_AFC](https://github.com/DIEHARDave/afc-kiln) (clone into `/data/ad5x/plugins/afc`, `ENABLE_PLUGIN`) |
+
+On Kiln, a hub with more than one IFS shows as 4 lanes until Kiln's own
+`ifs.py` takes more than 4 channels.
+
+## Install
+
+```sh
+cd ~ && git clone https://github.com/DIEHARDave/lanetag-hub-klipper
+~/lanetag-hub-klipper/install.sh
+```
+
+Options: `-k <klipper folder>` (default `~/klipper`, else
+`~/klipper-upstream`), `-c <config folder>` (default
+`~/printer_data/config`), `-p <printer config>` (default `printer.cfg`;
+`printer_upstream.cfg` on a FLSun T1 with upstream Klipper), `-y` (yes to
+every question).
+
+What it does, asking first where it changes your files:
+
+1. **AFC** not installed? It offers to run **AFC's own installer**
+   (`install-afc.sh`). AFC has no IFS unit type: skip the unit there, or pick
+   any and delete that unit's config afterwards. This installer adds the IFS
+   unit. Without AFC you get the IFS driver alone (HelixScreen then shows at
+   most 4 IFS lanes).
+2. Links `ifs.py` (and `AFC_IFS.py` with AFC) into Klipper's `klippy/extras`,
+   so `git pull` here updates them. A file of that name that isn't a link to
+   this folder (Kiln's own `ifs.py`) is left alone.
+3. Writes **`lanetag_hub_ifs.cfg`** (the `[ifs]` section) with the hub's port,
+   which it finds by asking each free USB serial port for `Z2`, and adds
+   `[include lanetag_hub_ifs.cfg]` to your printer config. With AFC, also
+   **`AFC/AFC_IFS_hub.cfg`**: the IFS unit and 4 lanes per IFS unit (it asks
+   how many). Nothing is written when an `[ifs]` or `[AFC_IFS ...]` section
+   exists already. Files it wrote are yours; it never overwrites them.
+4. Adds `[update_manager lanetag-hub-klipper]` to `moonraker.conf`.
+
+Then set `head_sensor:` in `[ifs]` (and in `[AFC_IFS IFS]`) to your toolhead
+filament sensor and restart Klipper. `IFS_STATUS` shows the IFS; with AFC,
+PREP lists the lanes.
+
+`uninstall.sh` removes the links; your config files stay.
+
+## Toolhead sensor
+
+`head_sensor` is your toolhead (or runout) filament sensor by its full name,
+e.g. `filament_switch_sensor toolhead`. Loads stop when it sees filament,
+unloads end when it clears, and `IFS_TUNE` needs it. It must sit after the
+point where the lanes merge. (On the AD5X it is the analog sensor's
+`query_adc` name instead.)
+
+## Calibration
+
+**Merge point near the toolhead** (a 4-to-1 or 8-to-1 just above the
+extruder, as on the AD5X): the tuning commands measure everything.
+`IFS_TUNE_LOAD` measures each slot's distance to `head_sensor`, and
+`IFS_TUNE TUBE=1` (two slots with filament) finds the shortest pull-back
+that lets another lane past the merge.
+
+**Merge point far from the toolhead** (a splitter or union somewhere along
+a long tube): measure the path once with a tape and enter it. The tube test
+only shortens the pull-back from its current value, it never finds a
+longer one, and with no sensor at the splitter an automatic search would
+take a full reload per try.
+
+```ini
+[ifs]
+# after the head sensor clears, pull the strand back past the splitter:
+# switch-to-splitter distance plus a margin (default 70)
+retract_length: 1700
+# the IFS feeds/pulls at most this far (default 1000): longer than the
+# longest lane path from the IFS to the head sensor
+load_length: 2000
+eject_length: 2000
+# a pull-back of 1.7 m at 1200 mm/min takes ~85 s (default 60 s)
+unload_timeout: 180
+```
+
+Then run `IFS_TUNE_LOAD`: each slot's load distance is measured from where
+that pull-back parks it. The pull-back is one value for every lane; with
+lanes merging at different points, enter the longest. Every swap moves the
+strand that far both ways, so a splitter near the toolhead makes swaps much
+faster.
+
+## Updates
+
+Through Moonraker's update manager (Mainsail/Fluidd). After an update that
+changes `ifs.py` or `AFC_IFS.py`, restart the Klipper service (not only
+`RESTART`: Klipper keeps modules it already loaded).
+
+## Files and license
+
+`ifs.py` is Kiln OS's `klipper/extras/ifs.py` from the fork
+DIEHARDave/kiln-os, branch `ifs-switch-sensor`: Kiln OS v1.2.1's module with
+more than four channels and `head_sensor` taking a Klipper filament sensor
+(both offered to Kiln OS). `AFC_IFS.py` is AFC's IFS unit, the same file as
+in zmod_afc_full and KILN_AFC (it follows AFC v1.3.0); this repo is its home
+until AFC takes it. Everything here is under the GNU GPLv3 (`LICENSE`).
