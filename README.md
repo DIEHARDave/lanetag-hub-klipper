@@ -115,7 +115,8 @@ faster.
 
 ## Updates
 
-Through Moonraker's update manager (Mainsail/Fluidd). After an update that
+Through Moonraker's update manager (Mainsail/Fluidd), on the `stable`
+channel: tagged releases only. After an update that
 changes `ifs.py` or `AFC_IFS.py`, restart the Klipper service (not only
 `RESTART`: Klipper keeps modules it already loaded).
 

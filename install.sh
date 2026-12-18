@@ -378,7 +378,7 @@ moonraker_entry() {
 
 [update_manager lanetag-hub-klipper]
 type: git_repo
-channel: dev
+channel: stable
 path: $HERE
 origin: $REPO_URL
 primary_branch: main
