@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/logo/lanetag-hub-klipper-logo-dark.svg">
+  <img alt="LaneTag Hub for Klipper" src="docs/logo/lanetag-hub-klipper-logo.svg" width="540">
+</picture>
+
 # LaneTag Hub for Klipper
 
 The Klipper side of [LaneTag Hub](https://github.com/DIEHARDave/lanetag-hub):
@@ -127,4 +132,6 @@ DIEHARDave/kiln-os, branch `ifs-switch-sensor`: Kiln OS v1.2.1's module with
 more than four channels and `head_sensor` taking a Klipper filament sensor
 (both offered to Kiln OS). `AFC_IFS.py` is AFC's IFS unit, the same file as
 in zmod_afc_full and KILN_AFC (it follows AFC v1.3.0); this repo is its home
-until AFC takes it. Everything here is under the GNU GPLv3 (`LICENSE`).
+until AFC takes it. Everything here is under the GNU GPLv3 (`LICENSE`). The logo
+(`docs/logo/make_logo.py`, from LaneTag Hub's) uses Poppins Bold (SIL OFL),
+converted to outlines.
