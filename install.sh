@@ -191,16 +191,38 @@ kiln_channels_note() {
 
 # --- any other Klipper printer ---
 find_klipper() {
+    # The running Klipper says where it is: "<python> <klipper>/klippy/
+    # klippy.py <printer.cfg> ...". A FLSun T1 has a second, idle Klipper.
+    RUN_PY="" RUN_CFG=""
+    line=$(ps -eo args 2>/dev/null | grep '[k]lippy/klippy\.py' | head -1)
+    if [ -n "$line" ]; then
+        # shellcheck disable=SC2086
+        set -- $line
+        case "$1" in *python*) RUN_PY=$1; shift ;; esac
+        case "$1" in
+            */klippy/klippy.py)
+                [ -n "$KLIPPER" ] || KLIPPER=$(dirname "$(dirname "$1")")
+                case "$2" in *.cfg) RUN_CFG=$2 ;; esac ;;
+        esac
+    fi
     if [ -z "$KLIPPER" ]; then
+        found=""
         for d in "$HOME/klipper" "$HOME/klipper-upstream"; do
-            [ -d "$d/klippy/extras" ] && { KLIPPER=$d; break; }
+            [ -d "$d/klippy/extras" ] && found="$found $d"
         done
+        set -- $found
+        [ $# -gt 1 ] && die "Klipper isn't running and there are two Klipper folders ($*): give the one you use with -k"
+        KLIPPER=${1:-}
     fi
     [ -n "$KLIPPER" ] && [ -d "$KLIPPER/klippy/extras" ] || \
         die "no Klipper found; give its folder with -k"
     EXTRAS="$KLIPPER/klippy/extras"
-    [ -n "$CONFIG" ] || CONFIG="$HOME/printer_data/config"
+    if [ -z "$CONFIG" ]; then
+        if [ -n "$RUN_CFG" ]; then CONFIG=$(dirname "$RUN_CFG")
+        else CONFIG="$HOME/printer_data/config"; fi
+    fi
     [ -d "$CONFIG" ] || die "no config folder $CONFIG; give it with -c"
+    [ -z "$PRINTER_CFG" ] && [ -n "$RUN_CFG" ] && PRINTER_CFG=$RUN_CFG
     if [ -z "$PRINTER_CFG" ]; then
         # FLSun T1 with upstream Klipper (FLSUN_klipper): its own file
         if [ "$(basename "$KLIPPER")" = "klipper-upstream" ] && \
@@ -210,8 +232,13 @@ find_klipper() {
             PRINTER_CFG="$CONFIG/printer.cfg"
         fi
     fi
-    # Klipper's Python: FLSUN_klipper's upstream Klipper has its own venv
+    # Klipper's Python: the running one's, else by folder name (FLSUN_klipper's
+    # upstream Klipper has its own venv)
     VENV=""
+    if [ -n "$RUN_PY" ] && [ -x "$RUN_PY" ]; then
+        VENV=$(dirname "$RUN_PY")
+        return 0
+    fi
     case "$KLIPPER" in
         *upstream*) venvs="$HOME/klippy-env-upstream/bin $HOME/klippy-env/bin" ;;
         *) venvs="$HOME/klippy-env/bin" ;;
@@ -243,6 +270,11 @@ offer_afc() {
     note "AFC (AFC-Klipper-Add-On) is not installed. With AFC, the IFS lanes show"
     note "in AFC's panels and HelixScreen (more than 4 only through AFC), with"
     note "AFC's tool changes, spool tracking and runout handling."
+    if [ "$YES" = 1 ]; then
+        note "Not starting AFC's installer with -y (it asks questions): run this"
+        note "without -y, or install AFC yourself, then run this again."
+        return 0
+    fi
     ask "Install AFC now with AFC's own installer?" || {
         note "Going on without AFC: [ifs] only. Run this again after installing AFC."
         return 0
