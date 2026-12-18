@@ -1,0 +1,86 @@
+"""Tests of lanetag_hub.py's protocol core (no Klipper needed):
+python3 -m unittest discover tests"""
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import lanetag_hub as lh  # noqa: E402
+
+
+class Proto(unittest.TestCase):
+    def setUp(self):
+        self.sent = []
+        self.p = lh.HubProtocol(self.sent.append)
+
+    def test_request_numbers(self):
+        s1 = self.p.request("PING")
+        s2 = self.p.request("STATUS")
+        self.assertEqual(self.sent, ["!1 PING", "!2 STATUS"])
+        self.assertEqual((s1, s2), (1, 2))
+
+    def test_replies_matched_by_seq(self):
+        self.p.request("PING")
+        self.p.request("MOVE lane=5 d=50")
+        self.p.feed("!2 ok id=7 speed=fixed\r\n")
+        self.p.feed("!1 ok t=123")
+        self.assertEqual(self.p.take_reply(2), ("ok", {"id": 7, "speed": "fixed"}))
+        self.assertEqual(self.p.take_reply(1), ("ok", {"t": 123}))
+        self.assertIsNone(self.p.take_reply(1))
+
+    def test_error_reply(self):
+        self.p.feed('!4 err code=busy msg="unit 2 is moving lane 6"')
+        self.assertEqual(self.p.take_reply(4),
+                         ("err", {"code": "busy", "msg": "unit 2 is moving lane 6"}))
+
+    def test_events(self):
+        seen = []
+        self.p.listeners.append(lambda k, f: seen.append(k))
+        self.p.feed('@UNIT n=2 type=bmcu lanes=5-8 online=1 caps=feed,pull fw="AMS08 10.50.0.0"')
+        self.p.feed("@LANE n=5 unit=2 local=1 caps=feed,pull speed=fixed sensors=present")
+        self.p.feed("@LANE n=5 unit=2 state=feed present=1 move=3")
+        self.p.feed("@MOVE lane=5 id=3 state=done why=dist")
+        self.p.feed("@FAULT code=watchdog")
+        self.assertEqual(self.p.units[2]["fw"], "AMS08 10.50.0.0")
+        self.assertEqual(self.p.units[2]["lanes"], "5-8")
+        lane = self.p.lanes[5]
+        self.assertEqual((lane["caps"], lane["state"], lane["present"]),
+                         ("feed,pull", "feed", 1))
+        self.assertEqual(self.p.moves[3]["why"], "dist")
+        self.assertEqual(self.p.faults[-1]["code"], "watchdog")
+        self.assertEqual(seen, ["UNIT", "LANE", "LANE", "MOVE", "FAULT"])
+
+    def test_other_lines_ignored(self):
+        self.p.feed("F13 ok. FFS_state: 5 silk_state: 27")
+        self.p.feed("Z2 ok. software: \"LaneTag Hub\"")
+        self.assertEqual((self.p.replies, self.p.lanes), ({}, {}))
+
+    def test_crc(self):
+        p = lh.HubProtocol(self.sent.append, use_crc=True)
+        p.request("PING")
+        line = self.sent[-1]
+        body, crc = line.rsplit("*", 1)
+        self.assertEqual(int(crc, 16), lh.crc8(body))
+        good = "!1 ok t=5"
+        p.feed("%s*%02X" % (good, lh.crc8(good)))
+        self.assertEqual(p.take_reply(1), ("ok", {"t": 5}))
+        p.feed("!2 ok t=5*00")                  # wrong CRC: dropped
+        self.assertIsNone(p.take_reply(2))
+
+    def test_crc8_matches_hub(self):
+        # The hub's native_test uses the same CRC-8 (poly 0x07, init 0);
+        # check value of "123456789" for CRC-8/SMBUS is 0xF4.
+        self.assertEqual(lh.crc8("123456789"), 0xF4)
+
+    def test_lane_sensor(self):
+        class Hub:
+            proto = self.p
+        self.p.feed("@LANE n=5 unit=2 state=idle present=1 move=0")
+        self.assertTrue(lh.LaneSensor(Hub, 5).get_status()["filament_detected"])
+        self.p.feed("@LANE n=5 unit=2 state=idle present=0 move=0")
+        self.assertFalse(lh.LaneSensor(Hub, 5).get_status()["filament_detected"])
+        self.assertFalse(lh.LaneSensor(Hub, 9).get_status()["filament_detected"])
+
+
+if __name__ == "__main__":
+    unittest.main()

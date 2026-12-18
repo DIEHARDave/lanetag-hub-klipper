@@ -26,6 +26,18 @@ hub**.
 > (`IFS_TUNE_LOAD`). No print yet. Installed by hand there; the installer
 > itself is tested on fake Klipper trees.
 
+## Native protocol (experimental)
+
+**`lanetag_hub.py`** talks the hub's native protocol
+([docs/native-protocol.md](https://github.com/DIEHARDave/lanetag-hub/blob/main/docs/native-protocol.md))
+instead of IFS commands: the hub's units and lanes with what each can do
+(IFS, BMCU), `HUB_MOVE` / `HUB_STOP` / `HUB_STATUS`, a filament sensor per
+lane, and a watchdog that stops the units if Klipper goes away. It needs
+hub firmware newer than v0.1.0 and replaces `[ifs]` on the hub's port (they
+can't share it); config: [config/lanetag_hub_native.cfg](config/lanetag_hub_native.cfg).
+Tried with Klipper's reactor against a hub with an IFS and a BMCU, not yet
+on a printer. An AFC unit on top of it comes next.
+
 ## Zmod and Kiln OS
 
 Not needed there: their own plugins carry the same driver and AFC unit,

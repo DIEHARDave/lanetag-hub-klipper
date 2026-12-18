@@ -392,6 +392,9 @@ install_klipper() {
     msg "Klipper: $KLIPPER, config: $CONFIG, printer config: $(basename "$PRINTER_CFG")"
     offer_afc
     link ifs.py || die "ifs.py can't be linked"
+    # The native-protocol module: linked for whoever wants it, not set up
+    # (config/lanetag_hub_native.cfg; not with [ifs] on the same port).
+    link lanetag_hub.py || note "lanetag_hub.py not linked."
     if [ -e "$EXTRAS/AFC.py" ]; then
         link AFC_IFS.py || note "AFC's own AFC_IFS.py stays."
     fi
