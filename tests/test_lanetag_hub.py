@@ -84,3 +84,33 @@ class Proto(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReusedMoveId(unittest.TestCase):
+    """The hub numbers moves from 1 again after a reset or a new session
+    (seen on the T1): an old move's "done" must not end the new one."""
+
+    def rig(self):
+        hub = lh.LaneTagHub.__new__(lh.LaneTagHub)
+        hub.proto = lh.HubProtocol(lambda s: None)
+        hub.connected = True
+        hub.move_lanes = {}
+        hub.request = lambda line: {"id": 1}
+        hub.proto.feed("@MOVE lane=5 id=1 state=done why=fault")
+        return hub
+
+    def test_new_move_starts_running(self):
+        hub = self.rig()
+        mid = hub.move(5, -50)
+        self.assertEqual(mid, 1)
+        self.assertEqual(hub.proto.moves[1]["state"], "run")
+
+    def test_event_during_request_kept(self):
+        hub = self.rig()
+
+        def request(line):        # the move's own event lands before its reply
+            hub.proto.feed("@MOVE lane=5 id=1 state=done why=dist")
+            return {"id": 1}
+        hub.request = request
+        hub.move(5, -50)
+        self.assertEqual(hub.proto.moves[1]["why"], "dist")

@@ -282,7 +282,12 @@ class LaneTagHub:
             line += " v=%.1f" % v
         if timeout_s:
             line += " timeout=%d" % int(timeout_s * 1000)
+        before = self.proto.moves.copy()
         mid = self.request(line).get("id")
+        # The hub numbers moves again from 1 (after a reset or a new
+        # session): an old move's "done" under this id must not end this one.
+        if mid is not None and self.proto.moves.get(mid) is before.get(mid):
+            self.proto.moves[mid] = {"lane": lane, "id": mid, "state": "run"}
         self.move_lanes[mid] = lane
         return mid
 
