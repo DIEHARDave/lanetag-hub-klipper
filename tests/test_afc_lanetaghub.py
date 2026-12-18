@@ -429,6 +429,27 @@ class Unit(unittest.TestCase):
         self.assertIn("empty", afc.failures[0])
         self.assertFalse(unit.busy)
 
+    def test_unload_pulls_during_the_retracts_then_frees_the_extruder(self):
+        unit, hub, afc, lane, path = rig(opts={"unload_length": 120})
+        unit.unit_load_lane(lane, Extruder())
+        hub.log.clear()
+        afc.e.clear()
+        unit.printer.scripts.clear()
+        lane.tool_loaded = True
+        seen = []
+        orig = afc.move_e_pos
+
+        def move_e_pos(amount, speed, log="", wait_tool=False):
+            seen.append((amount, len(hub.log)))
+            orig(amount, speed, log, wait_tool)
+        afc.move_e_pos = move_e_pos
+        self.assertTrue(unit.unit_unload_lane(lane, Extruder()))
+        self.assertEqual(seen[0], (-2, 0))                  # quick pull: no lane move yet
+        self.assertEqual(seen[1:], [(-15., 1), (-30., 1)])  # retracts: the lane pulling
+        self.assertEqual(hub.log[0], ("move", 5, -1500.))
+        self.assertEqual(unit.printer.scripts,
+                         ["SET_STEPPER_ENABLE STEPPER=extruder ENABLE=0"])
+
     def test_unload_with_a_dead_sensor_pulls_whole_length(self):
         # T1: the sensor reads empty with the strand in it; a stop on it
         # would catch the BMCU as its pull starts
