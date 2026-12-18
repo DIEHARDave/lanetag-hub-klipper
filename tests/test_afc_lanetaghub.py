@@ -105,9 +105,13 @@ class FakeHub:
         self.next_id = 1
         self.refuse = None
         self.measures = False           # the unit reports lane positions (BMCU)
+        self.jumps = []                 # counter jumps, one per read
 
     def lane_pos(self, n):
-        return self.path.pos.get(n, 0.) if self.measures else None
+        if not self.measures:
+            return None
+        self.offset = getattr(self, "offset", 0.) + (self.jumps.pop(0) if self.jumps else 0.)
+        return self.path.pos.get(n, 0.) + self.offset
 
     def lane_present(self, n):
         return self.present.get(n)
@@ -342,6 +346,20 @@ class Unit(unittest.TestCase):
         self.assertFalse(unit.unit_load_lane(lane, Extruder()))
         self.assertIn("followed 0 mm", afc.failures[0])
         self.assertNotIn(40., afc.e)        # no tool_stn
+
+    def test_counter_jump_is_no_grip(self):
+        # T1: the strand stuck in a combiner short of the gears; the BMCU's
+        # counter jumped 357 mm once
+        unit, hub, afc, lane, path = self.dead_sensor_rig()
+        path.slips = True
+        hub.jumps = [0., 357.]
+        self.assertFalse(unit.unit_load_lane(lane, Extruder()))
+        self.assertIn("followed 0 mm", afc.failures[0])
+
+    def test_one_jump_among_followed_steps(self):
+        unit, hub, afc, lane, path = self.dead_sensor_rig()
+        hub.jumps = [0., 0., 0., 357.]
+        self.assertTrue(unit.unit_load_lane(lane, Extruder()))
 
     def test_backup_needs_a_measuring_unit(self):
         unit, hub, afc, lane, path = self.dead_sensor_rig(measures=False)

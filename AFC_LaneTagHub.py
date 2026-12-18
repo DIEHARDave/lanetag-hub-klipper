@@ -67,7 +67,7 @@ except:
 HUB_TYPE = "LaneTagHub"
 MAX_LANES = 16
 CONNECT_WAIT = 30.0     # seconds PREP waits for the hub
-GRIP_SETTLE = 1.0       # seconds before the lane position after the reach
+GRIP_SETTLE = 0.5       # seconds before a lane position after a reach step
 
 # One presence sensor per lane and no AFC lane motor, like the IFS
 for _type_list in (afc_lane_module.ONLY_LOAD_TYPES, afc_lane_module.EXCLUDE_TYPES,
@@ -330,7 +330,12 @@ class afcLaneTagHub(afcUnit):
         assists (a BMCU feeds as the extruder pulls)."""
         speed = getattr(cur_extruder, "tool_load_speed", 25.) or 25.
         n = self.hub_lane(cur_lane)
-        start = self.lane_pos(n)
+        # The unit's position, read after each step: a step counts as
+        # followed only if the lane moved about as far (a BMCU's counter can
+        # jump when its mode changes; a strand stuck short of the gears,
+        # e.g. in a combiner, doesn't move at all)
+        prev = self.lane_pos(n) if self.grip_follow > 0 else None
+        followed = 0.
         done = 0.
         while done < self.reach_length:
             if cur_lane.get_toolhead_pre_sensor_state():
@@ -338,14 +343,17 @@ class afcLaneTagHub(afcUnit):
             step = min(self.reach_step, self.reach_length - done)
             self.afc.move_e_pos(step, speed, "reach sensor", wait_tool=True)
             done += step
+            if prev is not None:
+                self.reactor.pause(self.reactor.monotonic() + GRIP_SETTLE)
+                cur = self.lane_pos(n)
+                if cur is not None and 0.5 * step <= abs(cur - prev) <= 2. * step:
+                    followed += step
+                prev = cur
         if cur_lane.get_toolhead_pre_sensor_state():
             return "sensor"
         why = f"dist, then {done:.0f} mm of extruder"
-        if start is None or self.grip_follow <= 0:
+        if self.grip_follow <= 0 or (prev is None and followed == 0):
             return why
-        self.reactor.pause(self.reactor.monotonic() + GRIP_SETTLE)  # a fresh reading
-        end = self.lane_pos(n)
-        followed = abs(end - start) if end is not None else 0.
         if followed >= self.grip_follow * done:
             msg = (f"AFC_LaneTagHub: {cur_lane.name}: the toolhead sensor did not see the "
                    f"filament, but the lane followed {followed:.0f} of {done:.0f} mm of "
