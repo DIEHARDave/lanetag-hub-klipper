@@ -107,6 +107,31 @@ class afcLaneTagHub(afcUnit):
         # Turn the extruder's motor off after the unload's retracts, so its
         # gears don't hold the rest of the strand against the lane's pull
         self.free_extruder = config.getboolean("free_extruder", True)
+        # Unload: put a BMCU lane in its pre-pull mode before the tip forming
+        # (it then never pushes the soft tip, it only takes up what the
+        # extruder retracts). An IFS lane doesn't push once released.
+        self.unload_prepull = config.getboolean("unload_prepull", True)
+        # Unload: seconds to wait after the tip forming, before the
+        # retracts and the pull (lets the tip set)
+        self.unload_cool_time = config.getfloat("unload_cool_time", 0., minval=0.)
+        # Unload: when the lane's pull starts: with the extruder's first
+        # retract (start), after it (half), or after all retracts (end)
+        self.unload_pull_start = config.getchoice(
+            "unload_pull_start", {"start": "start", "half": "half", "end": "end"}, "half")
+        # HUB_CALIBRATE_LANE: pull step (mm), most it pulls, and how much of
+        # the strand to leave in the unit after an unload
+        self.calibrate_step = config.getfloat("calibrate_step", 25., above=0.)
+        self.calibrate_max = config.getfloat("calibrate_max", 4000., above=0.)
+        self.calibrate_keep = config.getfloat("calibrate_keep", 50., minval=0.)
+        # Per hub lane: load_length_<n>, unload_length_<n> (from
+        # HUB_CALIBRATE_LANE) override the values above for that lane
+        self.lane_lengths: Dict[str, float] = {}
+        for i in range(1, MAX_LANES + 1):
+            for key in ("load_length", "unload_length"):
+                v = config.getfloat(f"{key}_{i}", None, minval=0.)
+                if v is not None:
+                    self.lane_lengths[f"{key}_{i}"] = v
+        self.calibrating: Optional[Dict[str, Any]] = None
         self.poll_interval = config.getfloat("poll_interval", 0.5, minval=0.1)
         # Readings a lane must hold before AFC hears of a change
         self.stable_polls = config.getint("stable_polls", 2, minval=1)
@@ -120,6 +145,10 @@ class afcLaneTagHub(afcUnit):
         self.busy = False
         self.logo = "<span class=success--text>LaneTag Hub ready</span>\n"
         self.logo_error = "<span class=error--text>LaneTag Hub not ready</span>\n"
+        self.gcode.register_command(
+            "HUB_CALIBRATE_LANE", self.cmd_HUB_CALIBRATE_LANE,
+            desc="LaneTag Hub: unload a loaded lane and measure its path "
+                 "(suggests load_length_<n> / unload_length_<n>)")
         self.prepare_varfile(config)
 
     def prepare_varfile(self, config: ConfigWrapper) -> None:
@@ -165,6 +194,10 @@ class afcLaneTagHub(afcUnit):
 
     def hub_lane(self, lane: AFCLane) -> int:
         return self.lane_of.get(lane.name, getattr(lane, "index", 0))
+
+    def length(self, key: str, n: int) -> float:
+        """load_length / unload_length for hub lane n (its own if set)."""
+        return self.lane_lengths.get(f"{key}_{n}", getattr(self, key))
 
     def connected(self) -> bool:
         return bool(self.link is not None and self.link.connected)
@@ -299,9 +332,10 @@ class afcLaneTagHub(afcUnit):
         try:
             if self.hold_extruder:
                 self.hold_gears(cur_extruder)
-            mid = self.link.move(n, self.load_length)
+            load_length = self.length("load_length", n)
+            mid = self.link.move(n, load_length)
             why = self.link.wait_move(mid, stop_when=cur_lane.get_toolhead_pre_sensor_state,
-                                     timeout_s=60. + self.load_length * 0.2)
+                                     timeout_s=60. + load_length * 0.2)
             # Stopped short (at the gears): the unit assists from here (a
             # BMCU pushes as the extruder pulls), so no lane feed alongside
             # tool_stn either: a feed that ran out its length would stop
@@ -311,7 +345,7 @@ class afcLaneTagHub(afcUnit):
                 why = self.reach_sensor(cur_lane, cur_extruder)
             if why not in ("sensor", "grip"):
                 return self.fail(cur_lane, f"{cur_lane.name}: no filament at the toolhead "
-                                 f"sensor after {self.load_length:.0f} mm (move ended: "
+                                 f"sensor after {load_length:.0f} mm (move ended: "
                                  f"{why}). Check the path, or raise load_length.", gcmd)
             if not load_to_gears:
                 # Into the gears and to the nozzle: the extruder's tool_stn,
@@ -388,6 +422,64 @@ class afcLaneTagHub(afcUnit):
         except Exception as e:     # a missing stepper name: go on
             self.logger.info(f"AFC_LaneTagHub: could not set {name}: {e}")
 
+    def prepull(self, n: int) -> None:
+        """A BMCU lane to its pre-pull mode (see unload_prepull)."""
+        try:
+            if self.link.prepull(n):
+                self.logger.debug(f"AFC_LaneTagHub: hub lane {n}: pre-pull")
+        except (HubError, AttributeError) as e:
+            self.logger.info(f"AFC_LaneTagHub: hub lane {n}: no pre-pull ({e})")
+
+    def pull_to_inlet(self, n: int) -> float:
+        """Pull hub lane n back in calibrate_step steps until its unit's
+        inlet sensor reads empty; returns how far (mm)."""
+        pulled = 0.
+        while pulled < self.calibrate_max:
+            if self.link.lane_present_now(n) is False:
+                break
+            mid = self.link.move(n, -self.calibrate_step)
+            self.link.wait_move(mid, timeout_s=30. + self.calibrate_step * 0.2)
+            pulled += self.calibrate_step
+        return pulled
+
+    cmd_HUB_CALIBRATE_LANE_help = "LaneTag Hub: unload a loaded lane and measure its path"
+
+    def cmd_HUB_CALIBRATE_LANE(self, gcmd: Any) -> None:
+        """HUB_CALIBRATE_LANE LANE=<AFC lane>: with the lane loaded to the
+        nozzle, run the unload with the lane's pull in calibrate_step steps
+        until the unit's inlet sensor clears, then suggest this lane's
+        unload_length_<n> and load_length_<n>."""
+        name = gcmd.get("LANE")
+        lane = self.lanes.get(name)
+        if lane is None:
+            raise gcmd.error(f"{name} is not a lane of {self.name}")
+        if not getattr(lane, "tool_loaded", False):
+            raise gcmd.error(f"{name} is not loaded to the toolhead: load it first "
+                             f"(its T command), then run this again")
+        n = self.hub_lane(lane)
+        self.calibrating = {}
+        try:
+            self.gcode.run_script_from_command(f"TOOL_UNLOAD LANE={name}")
+            got = dict(self.calibrating)
+        finally:
+            self.calibrating = None
+        if "pulled" not in got:
+            raise gcmd.error(f"{name}: the unload did not finish; nothing measured")
+        path = got["retracted"] + got["pulled"]
+        stn = got.get("stn", 0.)
+        unload = max(0., path - stn - self.calibrate_keep)
+        load = unload + 100.
+        gcmd.respond_info(
+            f"{name} (hub lane {n}): from the nozzle to the unit's inlet sensor about "
+            f"{path:.0f} mm ({got['retracted']:.0f} mm of extruder retract, "
+            f"{got['pulled']:.0f} mm of lane pull in {self.calibrate_step:.0f} mm steps).\n"
+            f"Suggested, in [AFC_LaneTagHub {self.name}]:\n"
+            f"  unload_length_{n}: {unload:.0f}   (leaves {self.calibrate_keep:.0f} mm "
+            f"past the inlet sensor, after tool_stn {stn:.0f})\n"
+            f"  load_length_{n}: {load:.0f}\n"
+            f"The end is now at the unit's inlet: push it back in until the unit "
+            f"has it (a BMCU: up to its gears; a load feed takes it from there).")
+
     def lane_pos(self, n: int) -> Optional[float]:
         """The lane's position from its unit (mm), None if it has none."""
         try:
@@ -397,51 +489,79 @@ class afcLaneTagHub(afcUnit):
 
     def unit_unload_lane(self, cur_lane: AFCLane, cur_extruder: Any,
                          gcmd: Any = "callback") -> bool:
-        """Unload a lane from the toolhead (AFC unload_sequence's hook)."""
+        """Unload a lane from the toolhead (AFC unload_sequence's hook).
+
+        1. unload_prepull: a BMCU lane goes to its pre-pull mode (it no longer
+           pushes the soft tip, it only takes up what the extruder retracts)
+        2. AFC's cut / tip forming, then unload_cool_time
+        3. the extruder retracts tool_stn_unload in two parts; the lane's pull
+           starts at unload_pull_start (start, half or end)
+        4. free_extruder: the extruder's motor lets go of what is left
+        5. the pull goes on until the toolhead sensor clears, then
+           unload_length more; with a sensor that read empty from the start
+           (it can't tell), unload_length in all
+        HUB_CALIBRATE_LANE runs this with the pull in steps, to the unit's inlet.
+        """
         afc = self.afc
         n = self.hub_lane(cur_lane)
         if not self.connected():
             return self.fail(cur_lane, "LaneTag Hub not connected", gcmd)
         cur_lane.status = AFCLaneState.TOOL_UNLOADING
+        load_length = self.length("load_length", n)
+        unload_length = self.length("unload_length", n)
+        calib = self.calibrating
         self.busy = True
         try:
+            if self.unload_prepull:
+                self.prepull(n)
             afc.move_e_pos(-2, cur_extruder.tool_unload_speed, "Quick Pull", wait_tool=False)
             afc.do_tool_cut_tip_form(cur_lane, cur_extruder, gcmd=gcmd)
             afc.toolhead.wait_moves()
+            if self.unload_cool_time > 0:
+                self.reactor.pause(self.reactor.monotonic() + self.unload_cool_time)
             stn = getattr(cur_extruder, "tool_stn_unload", 0) or 0
-            # A sensor that already reads empty can't say when the strand is
-            # out (T1: it does with the strand in it): no stop on it, the
-            # whole pull. Stopping at once would catch the unit as it
-            # starts (a BMCU then holds the strand while the extruder
-            # retracts against it).
             sensed = cur_lane.get_toolhead_pre_sensor_state()
-            # The extruder's own unload first (the unit assists: a BMCU in
-            # "in use" follows it back), then the lane pulls during the
-            # rest of it, and the extruder's motor lets go, so its gears
-            # don't hold what is left of the strand against the pull.
-            if stn > 0:
-                afc.move_e_pos(-stn * 0.5, cur_extruder.tool_unload_speed, "STN unload",
+            first = stn * 0.5 if stn > 0 else 0.
+            # A sensor that reads empty already can't tell when the strand
+            # is out (T1: it does with the strand in it): pull unload_length
+            # only, never load_length (that would pull it out of the unit).
+            pull = load_length if sensed else unload_length
+            mid = None
+            if calib is None and self.unload_pull_start == "start":
+                mid = self.link.move(n, -pull)
+            if first:
+                afc.move_e_pos(-first, cur_extruder.tool_unload_speed, "STN unload",
                                wait_tool=True)
-            mid = self.link.move(n, -self.load_length)
+            if calib is None and self.unload_pull_start == "half":
+                mid = self.link.move(n, -pull)
             if stn > 0:
                 afc.move_e_pos(-stn, cur_extruder.tool_unload_speed, "STN unload",
                                wait_tool=True)
             if self.free_extruder:
                 self.hold_gears(cur_extruder, on=False)
-            why = self.link.wait_move(
-                mid, stop_when=(lambda: not cur_lane.get_toolhead_pre_sensor_state())
-                if sensed else None,
-                timeout_s=60. + self.load_length * 0.2)
-            if why != "sensor" and cur_lane.get_toolhead_pre_sensor_state():
-                return self.fail(cur_lane, f"{cur_lane.name}: the toolhead sensor still sees "
-                                 f"filament after the pull-back (move ended: {why})", gcmd)
-            if not sensed:
-                self.logger.info(f"AFC_LaneTagHub: {cur_lane.name}: the toolhead sensor read "
-                                 f"empty before the pull; pulled the whole load_length "
-                                 f"(move ended: {why}). Check the toolhead sensor.")
-            if self.unload_length > 0 and sensed:
-                mid = self.link.move(n, -self.unload_length)
-                self.link.wait_move(mid, timeout_s=60. + self.unload_length * 0.2)
+            if calib is not None:
+                calib["stn"] = float(getattr(cur_extruder, "tool_stn", 0) or 0)
+                calib["retracted"] = first + stn
+                calib["pulled"] = self.pull_to_inlet(n)
+            else:
+                if mid is None:
+                    mid = self.link.move(n, -pull)
+                why = self.link.wait_move(
+                    mid, stop_when=(lambda: not cur_lane.get_toolhead_pre_sensor_state())
+                    if sensed else None,
+                    timeout_s=60. + pull * 0.2)
+                if why != "sensor" and cur_lane.get_toolhead_pre_sensor_state():
+                    return self.fail(cur_lane, f"{cur_lane.name}: the toolhead sensor still "
+                                     f"sees filament after the pull-back (move ended: {why})",
+                                     gcmd)
+                if not sensed:
+                    self.logger.info(f"AFC_LaneTagHub: {cur_lane.name}: the toolhead sensor "
+                                     f"read empty before the pull; pulled unload_length "
+                                     f"({unload_length:.0f} mm, move ended: {why}). Check "
+                                     f"the toolhead sensor.")
+                elif unload_length > 0:
+                    mid = self.link.move(n, -unload_length)
+                    self.link.wait_move(mid, timeout_s=60. + unload_length * 0.2)
         except HubError as e:
             return self.fail(cur_lane, f"{cur_lane.name}: unload failed: {e}", gcmd)
         finally:

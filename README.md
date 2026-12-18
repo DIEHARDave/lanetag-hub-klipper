@@ -40,13 +40,16 @@ on a printer.
 
 **`AFC_LaneTagHub.py`** is the AFC unit on top of it: every hub lane (IFS,
 BMCU, ...) as an AFC lane. Loads feed until AFC's toolhead sensor sees
-filament, then the extruder's `tool_stn` with the lane feeding along, then
-release the lane; unloads pull back until the sensor clears, then
+filament (a BMCU stops at the extruder's gears; the extruder then pulls it
+on slowly), then the extruder's `tool_stn`, then release the lane; unloads
+retract with the lane pulling, then pull until the sensor clears and
 `unload_length` past the merge point; `LANE_UNLOAD` pulls `eject_length`
-back. Lane presence, inserts and runouts come from the hub. Config:
+back. Lane presence, inserts and runouts come from the hub.
+`HUB_CALIBRATE_LANE` measures a lane's path and suggests its lengths. Config:
 [config/AFC_LaneTagHub.cfg](config/AFC_LaneTagHub.cfg), instead of `[ifs]`
-+ `[AFC_IFS]` on the same hub. Tested against fakes of AFC and the hub
-only.
++ `[AFC_IFS]` on the same hub; every setting and what to change for which
+symptom: [docs/tuning.md](docs/tuning.md). Loads and unloads tested on an
+FLSun T1 with a BMCU lane; IFS lanes through it not yet.
 
 ## Zmod and Kiln OS
 

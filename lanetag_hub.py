@@ -334,6 +334,37 @@ class LaneTagHub:
     def release(self, lane):
         self.request("RELEASE lane=%d" % lane)
 
+    def unit_of(self, lane):
+        """The @UNIT fields of the unit that has hub lane `lane`, or None."""
+        for f in self.proto.units.values():
+            first, _, last = str(f.get("lanes", "")).partition("-")
+            try:
+                if int(first) <= lane <= int(last or first):
+                    return f
+            except ValueError:
+                continue
+        return None
+
+    def lane_present_now(self, lane):
+        """lane_present after a fresh STATUS of the lane."""
+        self.request("STATUS lane=%d" % lane)
+        return self.lane_present(lane)
+
+    def prepull(self, lane):
+        """A BMCU lane to its pre-pull mode (09 3F): it stops pushing and
+        only takes up what the extruder retracts. The hub's stop first ends
+        its assist (the channel is then held, which pre-pull accepts).
+        Returns False for other unit types."""
+        u = self.unit_of(lane)
+        if not u or u.get("type") != "bmcu":
+            return False
+        self.stop(lane)
+        got = self.raw("Z94 %d S 04 00 09 3F 00 %02X" % (u.get("n", 0), (lane - 1) % 4),
+                       wait=0.3)
+        if not any("reply" in g and "no reply" not in g for g in got):
+            raise HubError("pre-pull: no answer from the BMCU (%s)" % "; ".join(got))
+        return True
+
     # ---- session ----
 
     def _connect(self):

@@ -147,6 +147,39 @@ class RawLines(unittest.TestCase):
         self.assertEqual(p.raw, ["Z92 ok. [unit 2: online 1]"])
         self.assertEqual(p.lanes[5]["present"], 1)
 
+class PrePull(unittest.TestCase):
+    def rig(self, reply="Z94 ok. reply: ff 3d"):
+        hub = lh.LaneTagHub.__new__(lh.LaneTagHub)
+        hub.proto = lh.HubProtocol(lambda s: None)
+        hub.proto.feed("@UNIT n=1 type=ifs lanes=1-4 online=1")
+        hub.proto.feed("@UNIT n=2 type=bmcu lanes=5-8 online=1")
+        hub.sent = []
+        hub.request = lambda line: hub.sent.append(line) or {}
+        hub.raw = lambda line, wait=0.6: hub.sent.append(line) or [reply]
+        return hub
+
+    def test_bmcu_lane(self):
+        hub = self.rig()
+        self.assertTrue(hub.prepull(6))
+        self.assertEqual(hub.sent, ["STOP lane=6", "Z94 2 S 04 00 09 3F 00 01"])
+
+    def test_ifs_lane_untouched(self):
+        hub = self.rig()
+        self.assertFalse(hub.prepull(2))
+        self.assertEqual(hub.sent, [])
+
+    def test_no_answer_is_an_error(self):
+        hub = self.rig(reply="Z94 ok. no reply; raw:")
+        with self.assertRaises(lh.HubError):
+            hub.prepull(5)
+
+    def test_unit_of(self):
+        hub = self.rig()
+        self.assertEqual(hub.unit_of(4)["type"], "ifs")
+        self.assertEqual(hub.unit_of(8)["type"], "bmcu")
+        self.assertIsNone(hub.unit_of(9))
+
+
 
 if __name__ == "__main__":
     unittest.main()

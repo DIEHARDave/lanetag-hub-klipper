@@ -89,6 +89,7 @@ class Path:
         self.gears_at = gears_at        # a lane's feed stops here (a BMCU)
         self.pos = {}
         self.dead = False               # the sensor never sees filament (T1)
+        self.inlet_at = -1e9            # a lane's unit inlet sensor, as a position
         self.slips = False              # the extruder's gears don't grip
 
     def sensor(self):
@@ -106,6 +107,13 @@ class FakeHub:
         self.refuse = None
         self.measures = False           # the unit reports lane positions (BMCU)
         self.jumps = []                 # counter jumps, one per read
+
+    def prepull(self, n):
+        self.log.append(("prepull", n))
+        return True
+
+    def lane_present_now(self, n):
+        return self.path.pos.get(n, 0.) > self.path.inlet_at
 
     def lane_pos(self, n):
         if not self.measures:
@@ -243,11 +251,15 @@ class Printer:
         self.afc = afc
         self.scripts = []
         self.objs = {"lanetag_hub": hub, "AFC_hub Hub": types.SimpleNamespace(name="Hub")}
-        self.gcode = types.SimpleNamespace(respond_info=lambda s: None,
-                                           run_script_from_command=self.scripts.append)
+        self.commands = {}
+        self.gcode = types.SimpleNamespace(
+            respond_info=lambda s: None,
+            run_script_from_command=self.scripts.append,
+            register_command=lambda name, fn, desc=None: self.commands.__setitem__(name, fn))
         self.logger = types.SimpleNamespace(info=lambda s: None, error=lambda s: None)
+        self.pauses = []
         self.reactor = types.SimpleNamespace(monotonic=lambda: 0.,
-                                             pause=lambda t: None,
+                                             pause=self.pauses.append,
                                              register_timer=lambda f, t: None)
 
     def lookup_object(self, name, default=None):
@@ -264,7 +276,11 @@ class Config:
         return self.opts.get(k, default)
 
     def getfloat(self, k, default=None, **kw):
-        return float(self.opts.get(k, default))
+        v = self.opts.get(k, default)
+        return None if v is None else float(v)
+
+    def getchoice(self, k, choices, default=None):
+        return choices[self.opts.get(k, default)]
 
     def getint(self, k, default=None, **kw):
         return int(self.opts.get(k, default))
@@ -440,19 +456,20 @@ class Unit(unittest.TestCase):
         orig = afc.move_e_pos
 
         def move_e_pos(amount, speed, log="", wait_tool=False):
-            seen.append((amount, len(hub.log)))
+            seen.append((amount, len([e for e in hub.log if e[0] == "move"])))
             orig(amount, speed, log, wait_tool)
         afc.move_e_pos = move_e_pos
         self.assertTrue(unit.unit_unload_lane(lane, Extruder()))
         self.assertEqual(seen[0], (-2, 0))                  # quick pull: no lane move yet
         self.assertEqual(seen[1:], [(-15., 0), (-30., 1)])  # its own retract, then with the lane
-        self.assertEqual(hub.log[0], ("move", 5, -1500.))
+        self.assertEqual(hub.log[1], ("move", 5, -1500.))
         self.assertEqual(unit.printer.scripts,
                          ["SET_STEPPER_ENABLE STEPPER=extruder ENABLE=0"])
 
-    def test_unload_with_a_dead_sensor_pulls_whole_length(self):
+    def test_unload_with_a_dead_sensor_pulls_unload_length(self):
         # T1: the sensor reads empty with the strand in it; a stop on it
-        # would catch the BMCU as its pull starts
+        # would catch the BMCU as its pull starts, and load_length would
+        # pull the strand out of the unit
         unit, hub, afc, lane, path = rig(opts={"unload_length": 120})
         unit.unit_load_lane(lane, Extruder())
         path.dead = True
@@ -460,10 +477,88 @@ class Unit(unittest.TestCase):
         lane.tool_loaded = True
         lane.prep_state = True
         self.assertTrue(unit.unit_unload_lane(lane, Extruder()))
-        self.assertEqual(hub.log[0], ("move", 5, -1500.))
+        moves = [e for e in hub.log if e[0] == "move"]
+        self.assertEqual(moves, [("move", 5, -120.)])
         self.assertNotIn("stopped", [e[0] for e in hub.log])
-        self.assertNotIn(("move", 5, -120.), hub.log)
         self.assertFalse(lane.tool_loaded)
+
+    def unloaded(self, opts=None):
+        unit, hub, afc, lane, path = rig(opts=dict({"unload_length": 120}, **(opts or {})))
+        unit.unit_load_lane(lane, Extruder())
+        hub.log.clear()
+        afc.e.clear()
+        lane.tool_loaded = True
+        seen = []
+        orig = afc.move_e_pos
+
+        def move_e_pos(amount, speed, log="", wait_tool=False):
+            seen.append((amount, len([e for e in hub.log if e[0] == "move"])))
+            orig(amount, speed, log, wait_tool)
+        afc.move_e_pos = move_e_pos
+        self.assertTrue(unit.unit_unload_lane(lane, Extruder()))
+        return unit, hub, afc, seen
+
+    def test_prepull_before_the_tip_forming(self):
+        unit, hub, afc, seen = self.unloaded()
+        self.assertEqual(hub.log[0], ("prepull", 5))
+        unit, hub, afc, seen = self.unloaded({"unload_prepull": False})
+        self.assertNotIn(("prepull", 5), hub.log)
+
+    def test_pull_start_choices(self):
+        # (amount, lane moves started before it)
+        self.assertEqual(self.unloaded({"unload_pull_start": "start"})[3][1:],
+                         [(-15., 1), (-30., 1)])
+        self.assertEqual(self.unloaded({"unload_pull_start": "half"})[3][1:],
+                         [(-15., 0), (-30., 1)])
+        self.assertEqual(self.unloaded({"unload_pull_start": "end"})[3][1:],
+                         [(-15., 0), (-30., 0)])
+
+    def test_cool_time(self):
+        unit, hub, afc, seen = self.unloaded({"unload_cool_time": 4.})
+        self.assertEqual(unit.printer.pauses, [4.])
+        unit, hub, afc, seen = self.unloaded()
+        self.assertEqual(unit.printer.pauses, [])
+
+    def test_lane_lengths(self):
+        unit, hub, afc, lane, path = rig(opts={"load_length_5": 900, "unload_length_5": 70,
+                                               "unload_length": 120})
+        unit.unit_load_lane(lane, Extruder())
+        self.assertEqual(hub.log[0], ("move", 5, 900.))
+        hub.log.clear()
+        lane.tool_loaded = True
+        unit.unit_unload_lane(lane, Extruder())
+        self.assertEqual([e for e in hub.log if e[0] == "move"][-1], ("move", 5, -70.))
+
+    def test_calibrate_lane(self):
+        unit, hub, afc, lane, path = rig()
+        unit.unit_load_lane(lane, Extruder())
+        lane.tool_loaded = True
+        at = path.pos[5]
+        path.inlet_at = at - 1300.          # the unit's inlet sensor
+        printer = unit.printer
+        printer.gcode.run_script_from_command = (
+            lambda s: unit.unit_unload_lane(lane, Extruder()) if s == "TOOL_UNLOAD LANE=lane5"
+            else None)
+        out = []
+        gcmd = types.SimpleNamespace(get=lambda k, d=None: "lane5", respond_info=out.append,
+                                     error=Exception)
+        printer.commands["HUB_CALIBRATE_LANE"](gcmd)
+        # 45 mm of extruder retract (tool_stn_unload 30 * 1.5), then 25 mm steps
+        # until the inlet clears: 1255 + 45 = 1300 + a part step
+        self.assertIn("about 1320 mm", out[0])
+        self.assertIn("unload_length_5: 1230", out[0])    # 1320 - tool_stn 40 - keep 50
+        self.assertIn("load_length_5: 1330", out[0])
+        self.assertIsNone(unit.calibrating)
+        moves = [e for e in hub.log if e[0] == "move" and e[2] < 0]
+        self.assertTrue(moves and all(m[2] == -25. for m in moves))
+
+    def test_calibrate_needs_a_loaded_lane(self):
+        unit, hub, afc, lane, path = rig()
+        lane.tool_loaded = False
+        gcmd = types.SimpleNamespace(get=lambda k, d=None: "lane5", respond_info=print,
+                                     error=Exception)
+        with self.assertRaises(Exception):
+            unit.printer.commands["HUB_CALIBRATE_LANE"](gcmd)
 
     def test_unload_pulls_until_clear_then_unload_length(self):
         unit, hub, afc, lane, path = rig(opts={"unload_length": 120})
@@ -474,9 +569,10 @@ class Unit(unittest.TestCase):
         lane.prep_state = True
         self.assertTrue(unit.unit_unload_lane(lane, Extruder()))
         self.assertEqual(afc.e[:3], [-2, "cut", -15.])     # quick pull, cut, stn/2
-        self.assertEqual(hub.log[0], ("move", 5, -1500.))
-        self.assertEqual(hub.log[1][0], "stopped")         # sensor cleared
-        self.assertEqual(hub.log[2], ("move", 5, -120.))
+        self.assertEqual(hub.log[0], ("prepull", 5))
+        self.assertEqual(hub.log[1], ("move", 5, -1500.))
+        self.assertEqual(hub.log[2][0], "stopped")         # sensor cleared
+        self.assertEqual(hub.log[3], ("move", 5, -120.))
         self.assertFalse(path.sensor())
         self.assertFalse(lane.tool_loaded)
         self.assertEqual(lane.status, AFCLaneState.LOADED)
