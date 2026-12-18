@@ -429,6 +429,21 @@ class Unit(unittest.TestCase):
         self.assertIn("empty", afc.failures[0])
         self.assertFalse(unit.busy)
 
+    def test_unload_with_a_dead_sensor_pulls_whole_length(self):
+        # T1: the sensor reads empty with the strand in it; a stop on it
+        # would catch the BMCU as its pull starts
+        unit, hub, afc, lane, path = rig(opts={"unload_length": 120})
+        unit.unit_load_lane(lane, Extruder())
+        path.dead = True
+        hub.log.clear()
+        lane.tool_loaded = True
+        lane.prep_state = True
+        self.assertTrue(unit.unit_unload_lane(lane, Extruder()))
+        self.assertEqual(hub.log[0], ("move", 5, -1500.))
+        self.assertNotIn("stopped", [e[0] for e in hub.log])
+        self.assertNotIn(("move", 5, -120.), hub.log)
+        self.assertFalse(lane.tool_loaded)
+
     def test_unload_pulls_until_clear_then_unload_length(self):
         unit, hub, afc, lane, path = rig(opts={"unload_length": 120})
         unit.unit_load_lane(lane, Extruder())

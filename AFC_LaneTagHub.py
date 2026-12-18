@@ -408,17 +408,28 @@ class afcLaneTagHub(afcUnit):
                 # Free the tip from the gears, then retract with the lane
                 afc.move_e_pos(-stn * 0.5, cur_extruder.tool_unload_speed, "STN unload",
                                wait_tool=True)
+            # A sensor that already reads empty can't say when the strand is
+            # out (T1: it does with the strand in it): no stop on it, the
+            # whole pull. Stopping at once would catch the unit as it
+            # starts (a BMCU then holds the strand while the extruder
+            # retracts against it).
+            sensed = cur_lane.get_toolhead_pre_sensor_state()
             mid = self.link.move(n, -self.load_length)
             if stn > 0:
                 afc.move_e_pos(-stn, cur_extruder.tool_unload_speed, "STN unload",
                                wait_tool=False)
             why = self.link.wait_move(
-                mid, stop_when=lambda: not cur_lane.get_toolhead_pre_sensor_state(),
+                mid, stop_when=(lambda: not cur_lane.get_toolhead_pre_sensor_state())
+                if sensed else None,
                 timeout_s=60. + self.load_length * 0.2)
             if why != "sensor" and cur_lane.get_toolhead_pre_sensor_state():
                 return self.fail(cur_lane, f"{cur_lane.name}: the toolhead sensor still sees "
                                  f"filament after the pull-back (move ended: {why})", gcmd)
-            if self.unload_length > 0:
+            if not sensed:
+                self.logger.info(f"AFC_LaneTagHub: {cur_lane.name}: the toolhead sensor read "
+                                 f"empty before the pull; pulled the whole load_length "
+                                 f"(move ended: {why}). Check the toolhead sensor.")
+            if self.unload_length > 0 and sensed:
                 mid = self.link.move(n, -self.unload_length)
                 self.link.wait_move(mid, timeout_s=60. + self.unload_length * 0.2)
         except HubError as e:
