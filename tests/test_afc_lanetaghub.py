@@ -310,6 +310,7 @@ class Unit(unittest.TestCase):
         self.assertTrue(unit.unit_load_lane(lane, Extruder()))
         self.assertEqual(afc.e[:4], [5., 5., 5., 5.])
         self.assertEqual(afc.e[4:], [40.])                  # then tool_stn
+        self.assertNotIn(("move", 5, 40.), hub.log)         # the unit assists, no feed
         self.assertEqual(hub.log[-1], ("release", 5))
         self.assertEqual(afc.failures, [])
 

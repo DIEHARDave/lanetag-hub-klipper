@@ -284,7 +284,12 @@ class afcLaneTagHub(afcUnit):
             mid = self.link.move(n, self.load_length)
             why = self.link.wait_move(mid, stop_when=cur_lane.get_toolhead_pre_sensor_state,
                                      timeout_s=60. + self.load_length * 0.2)
-            if why == "dist" and self.reach_length > 0:
+            # Stopped short (at the gears): the unit assists from here (a
+            # BMCU pushes as the extruder pulls), so no lane feed alongside
+            # tool_stn either: a feed that ran out its length would stop
+            # the assist and leave the extruder pulling a locked strand.
+            assisted = why == "dist" and self.reach_length > 0
+            if assisted:
                 why = self.reach_sensor(cur_lane, cur_extruder)
             if why != "sensor":
                 return self.fail(cur_lane, f"{cur_lane.name}: no filament at the toolhead "
@@ -294,7 +299,10 @@ class afcLaneTagHub(afcUnit):
                 # Into the gears and to the nozzle: the extruder's tool_stn,
                 # with the lane feeding alongside so it isn't pulled dry.
                 stn = getattr(cur_extruder, "tool_stn", 0) or 0
-                if stn > 0:
+                if stn > 0 and assisted:
+                    self.afc.move_e_pos(stn, cur_extruder.tool_load_speed, "tool stn",
+                                        wait_tool=True)
+                elif stn > 0:
                     mid = self.link.move(n, stn)
                     self.afc.move_e_pos(stn, cur_extruder.tool_load_speed, "tool stn",
                                         wait_tool=True)
