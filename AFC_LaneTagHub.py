@@ -415,14 +415,15 @@ class afcLaneTagHub(afcUnit):
             # starts (a BMCU then holds the strand while the extruder
             # retracts against it).
             sensed = cur_lane.get_toolhead_pre_sensor_state()
-            # The lane pulls while the extruder retracts: a unit whose
-            # gearbox doesn't turn back by hand (a BMCU) would otherwise
-            # hold the strand against the extruder. Then the extruder's
-            # motor lets go, so its gears don't hold what is left in them.
-            mid = self.link.move(n, -self.load_length)
+            # The extruder's own unload first (the unit assists: a BMCU in
+            # "in use" follows it back), then the lane pulls during the
+            # rest of it, and the extruder's motor lets go, so its gears
+            # don't hold what is left of the strand against the pull.
             if stn > 0:
                 afc.move_e_pos(-stn * 0.5, cur_extruder.tool_unload_speed, "STN unload",
                                wait_tool=True)
+            mid = self.link.move(n, -self.load_length)
+            if stn > 0:
                 afc.move_e_pos(-stn, cur_extruder.tool_unload_speed, "STN unload",
                                wait_tool=True)
             if self.free_extruder:
