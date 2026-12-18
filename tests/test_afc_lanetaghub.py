@@ -196,6 +196,7 @@ class AFC:
         self.path = path
         self.lane_no = lane_no
         self.e = []
+        self.speeds = []
         self.failures = []
         self.post_unload_macro = None
         self.current_state = "Idle"
@@ -225,6 +226,7 @@ class AFC:
 
     def move_e_pos(self, amount, speed, log="", wait_tool=False):
         self.e.append(amount)
+        self.speeds.append(speed)
         # the extruder moves the strand of the lane that is in it
         if not self.path.slips:
             self.path.pos[self.lane_no] = self.path.pos.get(self.lane_no, 0.) + amount
@@ -389,6 +391,12 @@ class Unit(unittest.TestCase):
         unit, hub, afc, lane, path = rig(opts={"hold_extruder": False})
         self.assertTrue(unit.unit_load_lane(lane, Extruder()))
         self.assertEqual(unit.printer.scripts, [])
+
+    def test_reach_is_slow(self):
+        unit, hub, afc, lane, path = rig(sensor_at=818., gears_at=800.)
+        self.assertTrue(unit.unit_load_lane(lane, Extruder()))
+        self.assertEqual(afc.speeds[:4], [3.] * 4)          # the reach
+        self.assertEqual(afc.speeds[4:], [25.])             # tool_stn
 
     def test_reach_off(self):
         unit, hub, afc, lane, path = rig(sensor_at=818., gears_at=800.,

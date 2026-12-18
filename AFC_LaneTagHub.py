@@ -92,6 +92,9 @@ class afcLaneTagHub(afcUnit):
         # toolhead sensor, in steps, at most this far.
         self.reach_length = config.getfloat("reach_length", 50., minval=0.)
         self.reach_step = config.getfloat("reach_step", 5., above=0.)
+        # mm/s: slow, so the gears bite a blunt tip the unit only pushes
+        # lightly (T1: at 25 mm/s they skipped over it, at 2.5 they bit)
+        self.reach_speed = config.getfloat("reach_speed", 3., above=0.)
         # The unit as the toolhead sensor's backup: after the reach, a lane
         # whose unit measures it (a BMCU's distance counter) and that
         # followed the extruder at least this share of the reach is in the
@@ -334,7 +337,7 @@ class afcLaneTagHub(afcUnit):
         """The lane stopped short of the toolhead sensor (at the gears):
         pull it on with the extruder until the sensor sees it. The unit
         assists (a BMCU feeds as the extruder pulls)."""
-        speed = getattr(cur_extruder, "tool_load_speed", 25.) or 25.
+        speed = self.reach_speed
         n = self.hub_lane(cur_lane)
         # The unit's position, read after each step: a step counts as
         # followed only if the lane moved about as far (a BMCU's counter can
