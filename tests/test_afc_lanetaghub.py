@@ -239,9 +239,10 @@ class AFC:
 class Printer:
     def __init__(self, afc, hub):
         self.afc = afc
+        self.scripts = []
         self.objs = {"lanetag_hub": hub, "AFC_hub Hub": types.SimpleNamespace(name="Hub")}
         self.gcode = types.SimpleNamespace(respond_info=lambda s: None,
-                                           run_script_from_command=lambda s: None)
+                                           run_script_from_command=self.scripts.append)
         self.logger = types.SimpleNamespace(info=lambda s: None, error=lambda s: None)
         self.reactor = types.SimpleNamespace(monotonic=lambda: 0.,
                                              pause=lambda t: None,
@@ -369,6 +370,25 @@ class Unit(unittest.TestCase):
     def test_backup_off(self):
         unit, hub, afc, lane, path = self.dead_sensor_rig(opts={"grip_follow": 0.})
         self.assertFalse(unit.unit_load_lane(lane, Extruder()))
+
+    def test_extruder_held_before_the_feed(self):
+        unit, hub, afc, lane, path = rig()
+        hub.log.append("start")
+        printer = unit.printer
+        orig = hub.move
+
+        def move(n, d, v=None, timeout_s=None):
+            hub.log.append(("scripts", list(printer.scripts)))
+            return orig(n, d, v, timeout_s)
+        hub.move = move
+        self.assertTrue(unit.unit_load_lane(lane, Extruder()))
+        first = [e for e in hub.log if e and e[0] == "scripts"][0]
+        self.assertEqual(first[1], ["SET_STEPPER_ENABLE STEPPER=extruder ENABLE=1"])
+
+    def test_hold_extruder_off(self):
+        unit, hub, afc, lane, path = rig(opts={"hold_extruder": False})
+        self.assertTrue(unit.unit_load_lane(lane, Extruder()))
+        self.assertEqual(unit.printer.scripts, [])
 
     def test_reach_off(self):
         unit, hub, afc, lane, path = rig(sensor_at=818., gears_at=800.,

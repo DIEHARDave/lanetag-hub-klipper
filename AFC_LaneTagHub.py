@@ -97,6 +97,10 @@ class afcLaneTagHub(afcUnit):
         # followed the extruder at least this share of the reach is in the
         # gears, sensor or not (the load goes on, with a warning). 0 = off.
         self.grip_follow = config.getfloat("grip_follow", 0.6, minval=0., maxval=1.)
+        # Power the extruder motor before the lane feed, so its gears hold
+        # still: a unit that feeds until it feels pressure (a BMCU) stops at
+        # them instead of pushing through free gears and out a hot nozzle.
+        self.hold_extruder = config.getboolean("hold_extruder", True)
         self.poll_interval = config.getfloat("poll_interval", 0.5, minval=0.1)
         # Readings a lane must hold before AFC hears of a change
         self.stable_polls = config.getint("stable_polls", 2, minval=1)
@@ -287,6 +291,8 @@ class afcLaneTagHub(afcUnit):
                              "filament; unload it first", gcmd)
         self.busy = True
         try:
+            if self.hold_extruder:
+                self.hold_gears(cur_extruder)
             mid = self.link.move(n, self.load_length)
             why = self.link.wait_move(mid, stop_when=cur_lane.get_toolhead_pre_sensor_state,
                                      timeout_s=60. + self.load_length * 0.2)
@@ -365,6 +371,14 @@ class afcLaneTagHub(afcUnit):
             return "grip"
         seen = " ".join("-" if r is None else f"{r:.1f}" for r in reads)
         return why + f" (the lane followed {followed:.0f} mm; positions {seen})"
+
+    def hold_gears(self, cur_extruder: Any) -> None:
+        """Enable the extruder's motor (it holds its position)."""
+        name = getattr(cur_extruder, "name", None) or "extruder"
+        try:
+            self.gcode.run_script_from_command(f"SET_STEPPER_ENABLE STEPPER={name} ENABLE=1")
+        except Exception as e:     # a missing stepper name: load anyway
+            self.logger.info(f"AFC_LaneTagHub: could not hold {name}: {e}")
 
     def lane_pos(self, n: int) -> Optional[float]:
         """The lane's position from its unit (mm), None if it has none."""
