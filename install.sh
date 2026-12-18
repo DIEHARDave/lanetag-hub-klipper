@@ -145,6 +145,12 @@ EOF
 }
 hub_hint_zmod() {
     echo
+    port=$(sed -n '/^\[zmod_afc_full\]/,/^\[/s/^ifs_port:[[:space:]]*//p' \
+        "$MOD/user.cfg" 2>/dev/null | head -1)
+    if [ -n "$port" ]; then
+        note "ifs_port is set to $port in mod_data/user.cfg (a LaneTag Hub's link)."
+        return 0
+    fi
     note "A LaneTag Hub: in the IFS socket, add to mod_data/user.cfg"
     note "    [zmod_afc_full]"
     note "    ifs_port: /dev/ttyS4"
