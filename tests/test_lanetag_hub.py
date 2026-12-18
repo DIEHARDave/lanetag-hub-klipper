@@ -105,9 +105,6 @@ class LanePos(unittest.TestCase):
         self.assertIsNone(hub.lane_pos(5))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class ReusedMoveId(unittest.TestCase):
     """The hub numbers moves from 1 again after a reset or a new session
@@ -137,3 +134,19 @@ class ReusedMoveId(unittest.TestCase):
         hub.request = request
         hub.move(5, -50)
         self.assertEqual(hub.proto.moves[1]["why"], "dist")
+
+
+class RawLines(unittest.TestCase):
+    def test_kept_only_while_asked(self):
+        p = lh.HubProtocol(lambda s: None)
+        p.feed("Z92 ok. [unit 2: online 1]")
+        self.assertIsNone(p.raw)
+        p.raw = []
+        p.feed("@LANE n=5 present=1")
+        p.feed("Z92 ok. [unit 2: online 1]")
+        self.assertEqual(p.raw, ["Z92 ok. [unit 2: online 1]"])
+        self.assertEqual(p.lanes[5]["present"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -68,6 +68,7 @@ class HubProtocol:
         self.faults = []            # recent @FAULT fields
         self.hello = {}
         self.listeners = []         # f(kind, fields) per event
+        self.raw = None             # a list: other lines (IFS, Z replies) kept
 
     def request(self, line):
         """Send '!<seq> <line>' and return the seq to wait for."""
@@ -103,7 +104,9 @@ class HubProtocol:
         elif line.startswith("@"):
             kind, _, rest = line[1:].partition(" ")
             self._event(kind, parse_fields(rest))
-        # anything else: IFS / Z replies to someone else, ignored
+        elif self.raw is not None:  # an IFS / Z reply (HUB_RAW)
+            self.raw.append(line)
+        # else: IFS / Z replies to someone else, ignored
 
     def _event(self, kind, f):
         if kind == "UNIT" and "n" in f:
@@ -181,6 +184,9 @@ class LaneTagHub:
                                desc="LaneTag Hub: clear unit faults")
         gcode.register_command("HUB_SEND", self.cmd_HUB_SEND,
                                desc="LaneTag Hub: send one native request")
+        gcode.register_command("HUB_RAW", self.cmd_HUB_RAW,
+                               desc="LaneTag Hub: send one IFS or Z line (Z92, Z94...) "
+                                    "and show the reply")
 
     # ---- link ----
 
@@ -501,6 +507,28 @@ class LaneTagHub:
         except HubError as e:
             raise gcmd.error(str(e))
         gcmd.respond_info("ok %s" % (" ".join("%s=%s" % kv for kv in fields.items()),))
+
+    def raw(self, line, wait=0.6):
+        """Send one IFS/Z line in the session (the hub answers those too)
+        and return the reply lines that came within `wait` seconds."""
+        self.proto.raw = []
+        try:
+            self._write(line)
+            self.reactor.pause(self.reactor.monotonic() + wait)
+            return list(self.proto.raw)
+        finally:
+            self.proto.raw = None
+
+    def cmd_HUB_RAW(self, gcmd):
+        self._need()
+        line = gcmd.get("LINE").strip()
+        if not line or line[0].upper() not in "FZ":
+            raise gcmd.error("LINE= takes an IFS (F..) or Z line")
+        try:
+            got = self.raw(line, gcmd.get_float("WAIT", 0.6, minval=0.1, maxval=10.))
+        except HubError as e:
+            raise gcmd.error(str(e))
+        gcmd.respond_info("\n".join(got) if got else "(no reply)")
 
     # ---- status ----
 
