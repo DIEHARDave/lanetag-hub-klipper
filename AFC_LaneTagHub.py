@@ -335,6 +335,7 @@ class afcLaneTagHub(afcUnit):
         # jump when its mode changes; a strand stuck short of the gears,
         # e.g. in a combiner, doesn't move at all)
         prev = self.lane_pos(n) if self.grip_follow > 0 else None
+        reads = [prev]
         followed = 0.
         done = 0.
         while done < self.reach_length:
@@ -346,6 +347,7 @@ class afcLaneTagHub(afcUnit):
             if prev is not None:
                 self.reactor.pause(self.reactor.monotonic() + GRIP_SETTLE)
                 cur = self.lane_pos(n)
+                reads.append(cur)
                 if cur is not None and 0.5 * step <= abs(cur - prev) <= 2. * step:
                     followed += step
                 prev = cur
@@ -361,7 +363,8 @@ class afcLaneTagHub(afcUnit):
             self.logger.info(msg)
             self.gcode.respond_info(msg)
             return "grip"
-        return why + f" (the lane followed {followed:.0f} mm)"
+        seen = " ".join("-" if r is None else f"{r:.1f}" for r in reads)
+        return why + f" (the lane followed {followed:.0f} mm; positions {seen})"
 
     def lane_pos(self, n: int) -> Optional[float]:
         """The lane's position from its unit (mm), None if it has none."""
