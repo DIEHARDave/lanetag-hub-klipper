@@ -86,6 +86,11 @@ class afcLaneTagHub(afcUnit):
         self.unload_length = config.getfloat("unload_length", 100., minval=0.)
         self.eject_length = config.getfloat("eject_length", 300., minval=0.)
         self.release_after_load = config.getboolean("release_after_load", True)
+        # A unit that stops at the extruder's gears (a BMCU stops on its
+        # outlet's pressure): the extruder pulls the strand on to the
+        # toolhead sensor, in steps, at most this far.
+        self.reach_length = config.getfloat("reach_length", 50., minval=0.)
+        self.reach_step = config.getfloat("reach_step", 5., above=0.)
         self.poll_interval = config.getfloat("poll_interval", 0.5, minval=0.1)
         # Readings a lane must hold before AFC hears of a change
         self.stable_polls = config.getint("stable_polls", 2, minval=1)
@@ -279,6 +284,8 @@ class afcLaneTagHub(afcUnit):
             mid = self.link.move(n, self.load_length)
             why = self.link.wait_move(mid, stop_when=cur_lane.get_toolhead_pre_sensor_state,
                                      timeout_s=60. + self.load_length * 0.2)
+            if why == "dist" and self.reach_length > 0:
+                why = self.reach_sensor(cur_lane, cur_extruder)
             if why != "sensor":
                 return self.fail(cur_lane, f"{cur_lane.name}: no filament at the toolhead "
                                  f"sensor after {self.load_length:.0f} mm (move ended: "
@@ -302,6 +309,21 @@ class afcLaneTagHub(afcUnit):
         cur_lane.status = AFCLaneState.TOOL_LOADED
         self.afc.save_vars()
         return True
+
+    def reach_sensor(self, cur_lane: AFCLane, cur_extruder: Any) -> str:
+        """The lane stopped short of the toolhead sensor (at the gears):
+        pull it on with the extruder until the sensor sees it. The unit
+        assists (a BMCU feeds as the extruder pulls)."""
+        speed = getattr(cur_extruder, "tool_load_speed", 25.) or 25.
+        done = 0.
+        while done < self.reach_length:
+            if cur_lane.get_toolhead_pre_sensor_state():
+                return "sensor"
+            step = min(self.reach_step, self.reach_length - done)
+            self.afc.move_e_pos(step, speed, "reach sensor", wait_tool=True)
+            done += step
+        return "sensor" if cur_lane.get_toolhead_pre_sensor_state() else \
+            f"dist, then {done:.0f} mm of extruder"
 
     def unit_unload_lane(self, cur_lane: AFCLane, cur_extruder: Any,
                          gcmd: Any = "callback") -> bool:

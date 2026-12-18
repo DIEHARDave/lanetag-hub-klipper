@@ -84,8 +84,9 @@ class Path:
     """One lane's strand: position in mm past the lane's rest point; the
     toolhead sensor sits at `sensor_at`."""
 
-    def __init__(self, sensor_at=800.):
+    def __init__(self, sensor_at=800., gears_at=None):
         self.sensor_at = sensor_at
+        self.gears_at = gears_at        # a lane's feed stops here (a BMCU)
         self.pos = {}
 
     def sensor(self):
@@ -121,6 +122,9 @@ class FakeHub:
             if stop_when is not None and stop_when():
                 self.log.append(("stopped", n, round(done)))
                 return "sensor"
+            if (step > 0 and self.path.gears_at is not None
+                    and self.path.pos.get(n, 0.) >= self.path.gears_at):
+                break                   # stopped on pressure at the gears
             done += step
             self.path.pos[n] = self.path.pos.get(n, 0.) + step
         return "dist"
@@ -258,8 +262,8 @@ class Config:
         raise KeyError(name)
 
 
-def rig(sensor_at=800., opts=None):
-    path = Path(sensor_at)
+def rig(sensor_at=800., opts=None, gears_at=None):
+    path = Path(sensor_at, gears_at)
     hub = FakeHub(path)
     afc = AFC(path)
     unit = unitmod.afcLaneTagHub(Config(Printer(afc, hub), dict({"hub": "Hub"}, **(opts or {}))))
@@ -296,7 +300,24 @@ class Unit(unittest.TestCase):
         unit, hub, afc, lane, path = rig(sensor_at=5000.)
         self.assertFalse(unit.unit_load_lane(lane, Extruder()))
         self.assertIn("no filament at the toolhead", afc.failures[0])
+        self.assertEqual(afc.e, [5.] * 10)                  # reach_length, then gives up
         self.assertNotIn(("release", 5), hub.log)
+
+    def test_load_extruder_reaches_sensor(self):
+        # The T1 with a BMCU: the feed stops at the gears, 18 mm short of
+        # the switch; the extruder pulls it on in 5 mm steps.
+        unit, hub, afc, lane, path = rig(sensor_at=818., gears_at=800.)
+        self.assertTrue(unit.unit_load_lane(lane, Extruder()))
+        self.assertEqual(afc.e[:4], [5., 5., 5., 5.])
+        self.assertEqual(afc.e[4:], [40.])                  # then tool_stn
+        self.assertEqual(hub.log[-1], ("release", 5))
+        self.assertEqual(afc.failures, [])
+
+    def test_reach_off(self):
+        unit, hub, afc, lane, path = rig(sensor_at=818., gears_at=800.,
+                                         opts={"reach_length": 0.})
+        self.assertFalse(unit.unit_load_lane(lane, Extruder()))
+        self.assertEqual(afc.e, [])
 
     def test_load_refused_when_toolhead_full(self):
         unit, hub, afc, lane, path = rig()
