@@ -36,7 +36,17 @@ lane, and a watchdog that stops the units if Klipper goes away. It needs
 hub firmware newer than v0.1.0 and replaces `[ifs]` on the hub's port (they
 can't share it); config: [config/lanetag_hub_native.cfg](config/lanetag_hub_native.cfg).
 Tried with Klipper's reactor against a hub with an IFS and a BMCU, not yet
-on a printer. An AFC unit on top of it comes next.
+on a printer.
+
+**`AFC_LaneTagHub.py`** is the AFC unit on top of it: every hub lane (IFS,
+BMCU, ...) as an AFC lane. Loads feed until AFC's toolhead sensor sees
+filament, then the extruder's `tool_stn` with the lane feeding along, then
+release the lane; unloads pull back until the sensor clears, then
+`unload_length` past the merge point; `LANE_UNLOAD` pulls `eject_length`
+back. Lane presence, inserts and runouts come from the hub. Config:
+[config/AFC_LaneTagHub.cfg](config/AFC_LaneTagHub.cfg), instead of `[ifs]`
++ `[AFC_IFS]` on the same hub. Tested against fakes of AFC and the hub
+only.
 
 ## Zmod and Kiln OS
 

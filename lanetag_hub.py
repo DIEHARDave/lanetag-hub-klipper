@@ -158,6 +158,7 @@ class LaneTagHub:
         self.ping_timer = None
         self.retry_timer = None
         self.sensors = {}
+        self.move_lanes = {}        # move id -> lane
         self.proto = HubProtocol(self._write, self.use_crc)
         self.proto.listeners.append(self._on_event)
 
@@ -174,6 +175,8 @@ class LaneTagHub:
                                desc="LaneTag Hub: stop a lane's unit, or all")
         gcode.register_command("HUB_SELECT", self.cmd_HUB_SELECT,
                                desc="LaneTag Hub: select a lane")
+        gcode.register_command("HUB_RELEASE", self.cmd_HUB_RELEASE,
+                               desc="LaneTag Hub: unclamp a lane (IFS)")
         gcode.register_command("HUB_RESET", self.cmd_HUB_RESET,
                                desc="LaneTag Hub: clear unit faults")
         gcode.register_command("HUB_SEND", self.cmd_HUB_SEND,
@@ -258,6 +261,57 @@ class LaneTagHub:
             raise HubError("%s: %s %s" % (line.split()[0], fields.get("code", "?"),
                                           fields.get("msg", "")))
         return fields
+
+    # ---- API for other modules (AFC_LaneTagHub) ----
+
+    def lane_present(self, lane):
+        """True/False from the hub, None if the hub doesn't know the lane."""
+        f = self.proto.lanes.get(lane)
+        return None if f is None or "present" not in f else bool(f["present"])
+
+    def lane_state(self, lane):
+        return self.proto.lanes.get(lane, {}).get("state")
+
+    def move(self, lane, d, v=None, timeout_s=None):
+        """Start a lane move (d > 0 feeds, d < 0 pulls); returns its id.
+        Raises HubError when the hub refuses it."""
+        if not self.connected:
+            raise HubError("LaneTag Hub not connected")
+        line = "MOVE lane=%d d=%.1f" % (lane, d)
+        if v:
+            line += " v=%.1f" % v
+        if timeout_s:
+            line += " timeout=%d" % int(timeout_s * 1000)
+        mid = self.request(line).get("id")
+        self.move_lanes[mid] = lane
+        return mid
+
+    def wait_move(self, mid, stop_when=None, timeout_s=None, poll_s=0.05):
+        """Wait for a move's end; returns why it ended ('dist', 'stop',
+        'fault', 'timeout'...). stop_when(): checked every poll_s, stops the
+        move when it returns True ('sensor')."""
+        lane = self.move_lanes.get(mid)
+        end = self.reactor.monotonic() + (timeout_s or 600.)
+        stopped = False
+        while True:
+            m = self.proto.moves.get(mid, {})
+            if m.get("state") == "done":
+                return "sensor" if stopped else m.get("why")
+            now = self.reactor.monotonic()
+            if not stopped and stop_when is not None and stop_when():
+                self.stop(lane)
+                stopped = True
+                end = min(end, now + 5.)
+            elif now >= end:
+                self.stop(lane)
+                raise HubError("move %s on lane %s: no end in time" % (mid, lane))
+            self.reactor.pause(now + poll_s)
+
+    def stop(self, lane=None):
+        self.request("STOP" + (" lane=%d" % lane if lane else ""))
+
+    def release(self, lane):
+        self.request("RELEASE lane=%d" % lane)
 
     # ---- session ----
 
@@ -381,33 +435,17 @@ class LaneTagHub:
         v = gcmd.get_float("V", None, above=0.)
         wait = gcmd.get_int("WAIT", 1, minval=0, maxval=1)
         timeout = gcmd.get_float("TIMEOUT", None, above=1.)
-        line = "MOVE lane=%d d=%.1f" % (lane, d)
-        if v:
-            line += " v=%.1f" % v
-        if timeout:
-            line += " timeout=%d" % int(timeout * 1000)
         try:
-            mid = self.request(line).get("id")
+            mid = self.move(lane, d, v, timeout)
+            if not wait:
+                gcmd.respond_info("lane %d: move %s started" % (lane, mid))
+                return
+            why = self.wait_move(mid, timeout_s=(timeout or 60. + abs(d) * 0.2) + 5.)
         except HubError as e:
             raise gcmd.error(str(e))
-        if not wait:
-            gcmd.respond_info("lane %d: move %s started" % (lane, mid))
-            return
-        limit = (timeout or 60. + abs(d) * 0.2) + 5.
-        end = self.reactor.monotonic() + limit
-        while True:
-            m = self.proto.moves.get(mid, {})
-            if m.get("state") == "done":
-                why = m.get("why")
-                if why != "dist":
-                    raise gcmd.error("lane %d: move ended: %s" % (lane, why))
-                gcmd.respond_info("lane %d: moved %.1f mm" % (lane, d))
-                return
-            now = self.reactor.monotonic()
-            if now >= end:
-                self.request("STOP lane=%d" % lane)
-                raise gcmd.error("lane %d: no end of move in %.0f s" % (lane, limit))
-            self.reactor.pause(now + 0.1)
+        if why != "dist":
+            raise gcmd.error("lane %d: move ended: %s" % (lane, why))
+        gcmd.respond_info("lane %d: moved %.1f mm" % (lane, d))
 
     def cmd_HUB_STOP(self, gcmd):
         self._need()
@@ -422,6 +460,14 @@ class LaneTagHub:
         lane = self._lane_param(gcmd)
         try:
             self.request("SELECT lane=%d" % lane)
+        except HubError as e:
+            raise gcmd.error(str(e))
+
+    def cmd_HUB_RELEASE(self, gcmd):
+        self._need()
+        lane = self._lane_param(gcmd)
+        try:
+            self.release(lane)
         except HubError as e:
             raise gcmd.error(str(e))
 

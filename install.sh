@@ -397,6 +397,9 @@ install_klipper() {
     link lanetag_hub.py || note "lanetag_hub.py not linked."
     if [ -e "$EXTRAS/AFC.py" ]; then
         link AFC_IFS.py || note "AFC's own AFC_IFS.py stays."
+        # AFC unit for the native protocol: linked, not set up
+        # (config/AFC_LaneTagHub.cfg)
+        link AFC_LaneTagHub.py || note "AFC_LaneTagHub.py not linked."
     fi
     write_configs
     moonraker_entry

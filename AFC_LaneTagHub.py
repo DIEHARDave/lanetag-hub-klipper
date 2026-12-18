@@ -1,0 +1,443 @@
+# AFC unit for LaneTag Hub (native protocol) - EXPERIMENTAL
+#
+# Copyright (C) 2026 DIEHARDave
+# This file may be distributed under the terms of the GNU GPLv3 license.
+#
+# The hub's lanes as an AFC unit, through lanetag_hub.py (the hub's native
+# protocol): any mix of units behind the hub (Flashforge IFS, BMCU, ...)
+# shows up as AFC lanes. The hub moves filament; this unit decides how far:
+#   load:   feed until the toolhead sensor sees filament (stopped at once),
+#           then the extruder's tool_stn with the lane feeding alongside,
+#           then release the lane (an IFS clamps it) so the extruder pulls
+#   unload: AFC's quick pull and cut/tip forming, then the lane pulls back
+#           (with the extruder's tool_stn_unload) until the toolhead sensor
+#           clears, then unload_length more: past the point where the lanes
+#           merge
+#   eject:  LANE_UNLOAD pulls eject_length back and releases the lane
+# Lane presence comes from the hub; inserts and runouts go to AFC.
+#
+#   [lanetag_hub]                   # the hub (lanetag_hub.py)
+#   serial: /dev/serial/by-id/...
+#
+#   [AFC_LaneTagHub Hub]
+#   hub: Hub                        # AFC's (virtual) hub, as for an IFS
+#   lanetag_hub: lanetag_hub        # optional
+#   load_length: 1500               # longest feed to the toolhead sensor
+#   unload_length: 100              # after the sensor clears: past the merge
+#   eject_length: 300
+#
+#   [AFC_lane lane5]
+#   unit: Hub:5                     # hub lane 5
+
+from __future__ import annotations
+
+import os
+import traceback
+from configparser import Error as error
+from typing import Any, Dict, Optional, Tuple, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from configfile import ConfigWrapper
+    from extras.AFC_lane import AFCLane
+
+try: from extras.AFC_utils import ERROR_STR
+except:
+    raise error(f"Error when trying to import AFC_utils.ERROR_STR\n{traceback.format_exc()}")
+
+try: from extras.AFC_lane import AFCLaneState
+except:
+    raise error(ERROR_STR.format(import_lib="AFC_lane", trace=traceback.format_exc()))
+
+try: from extras.AFC_unit import afcUnit
+except:
+    raise error(ERROR_STR.format(import_lib="AFC_unit", trace=traceback.format_exc()))
+
+try: import extras.AFC_lane as afc_lane_module
+except:
+    raise error(ERROR_STR.format(import_lib="AFC_lane", trace=traceback.format_exc()))
+
+try: import extras.AFC_unit as afc_unit_module
+except:
+    raise error(ERROR_STR.format(import_lib="AFC_unit", trace=traceback.format_exc()))
+
+try: from extras.lanetag_hub import HubError
+except:
+    raise error(ERROR_STR.format(import_lib="lanetag_hub", trace=traceback.format_exc()))
+
+HUB_TYPE = "LaneTagHub"
+MAX_LANES = 16
+CONNECT_WAIT = 30.0     # seconds PREP waits for the hub
+
+# One presence sensor per lane and no AFC lane motor, like the IFS
+for _type_list in (afc_lane_module.ONLY_LOAD_TYPES, afc_lane_module.EXCLUDE_TYPES,
+                   afc_unit_module.SENSORLESS_UNITS):
+    if HUB_TYPE not in _type_list:
+        _type_list.append(HUB_TYPE)
+
+
+class afcLaneTagHub(afcUnit):
+    def __init__(self, config: ConfigWrapper):
+        super().__init__(config)
+        self.type = config.get("type", HUB_TYPE)
+        self.stepperless_drive = True
+        # The [lanetag_hub] object (the unit's own `hub:` is AFC's hub)
+        self.hub_name = config.get("lanetag_hub", "lanetag_hub")
+        self.load_length = config.getfloat("load_length", 1500., above=10.)
+        self.unload_length = config.getfloat("unload_length", 100., minval=0.)
+        self.eject_length = config.getfloat("eject_length", 300., minval=0.)
+        self.release_after_load = config.getboolean("release_after_load", True)
+        self.poll_interval = config.getfloat("poll_interval", 0.5, minval=0.1)
+        # Readings a lane must hold before AFC hears of a change
+        self.stable_polls = config.getint("stable_polls", 2, minval=1)
+        # AFC's runout on an empty lane while printing (the hub's lane sensor)
+        self.afc_runout = config.getboolean("afc_runout", True)
+
+        self.hub: Any = None
+        self.lane_of: Dict[str, int] = {}
+        self.seen: Dict[str, bool] = {}
+        self.pending: Dict[str, Tuple[bool, int]] = {}
+        self.busy = False
+        self.logo = "<span class=success--text>LaneTag Hub ready</span>\n"
+        self.logo_error = "<span class=error--text>LaneTag Hub not ready</span>\n"
+        self.prepare_varfile(config)
+
+    def prepare_varfile(self, config: ConfigWrapper) -> None:
+        """AFC.var.unit, which PREP needs (install-afc.sh normally makes it)."""
+        try:
+            var = config.getsection("AFC").get("VarFile", None, note_valid=False)
+        except Exception:
+            var = None
+        if not var:
+            return
+        var = os.path.expanduser(var)
+        try:
+            os.makedirs(os.path.dirname(var), exist_ok=True)
+            if not os.path.exists(f"{var}.unit"):
+                with open(f"{var}.unit", "w") as f:
+                    f.write("{}")
+        except OSError as e:
+            self.logger.info(f"AFC_LaneTagHub: {var}: {e}")
+
+    # ---- setup ----
+
+    def handle_connect(self) -> None:
+        super().handle_connect()
+        self.hub = self.printer.lookup_object(self.hub_name, None)
+        if self.hub is None:
+            raise error(f"[AFC_LaneTagHub {self.name}]: no [{self.hub_name}] section "
+                        "(lanetag_hub.py) for the hub; set lanetag_hub: if it has another name")
+        for lane in self.lanes.values():
+            n = getattr(lane, "index", 0)
+            if not 1 <= n <= MAX_LANES:
+                raise error(f"[{lane.fullname}]: unit must be {self.name}:<hub lane 1-"
+                            f"{MAX_LANES}>, e.g. unit: {self.name}:5")
+            self.lane_of[lane.name] = n
+            # The poll drives the lane sensor; there is no AFC hub sensor
+            lane.prep_state = False
+            lane._load_state = False
+            lane.loaded_to_hub = False
+
+    def handle_ready(self) -> None:
+        super().handle_ready()
+        self.reactor.register_timer(self.poll_safe,
+                                    self.reactor.monotonic() + self.poll_interval)
+
+    def hub_lane(self, lane: AFCLane) -> int:
+        return self.lane_of.get(lane.name, getattr(lane, "index", 0))
+
+    def connected(self) -> bool:
+        return bool(self.hub is not None and self.hub.connected)
+
+    def prepped(self) -> bool:
+        return (bool(self.lanes)
+                and all(getattr(lane, "_afc_prep_done", False) for lane in self.lanes.values()))
+
+    # ---- presence ----
+
+    def set_presence(self, lane: AFCLane, present: bool) -> None:
+        lane.prep_state = present
+        lane.loaded_to_hub = present
+        lane._load_state = False
+
+    def send_lane_data(self, lane: AFCLane) -> None:
+        if getattr(self.afc, "moonraker", None) is not None:
+            lane.send_lane_data()
+
+    def poll_safe(self, eventtime: float) -> float:
+        try:
+            return self.poll(eventtime)
+        except Exception:
+            self.logger.error(f"AFC_LaneTagHub: poll failed\n{traceback.format_exc()}")
+            return eventtime + max(self.poll_interval, 5.0)
+
+    def poll(self, eventtime: float) -> float:
+        wake = eventtime + self.poll_interval
+        if (self.busy
+            or not self.connected()
+            or not self.prepped()
+            or self.afc.current_state not in ("Idle", None)):
+            return wake
+        for lane in self.lanes.values():
+            present = self.hub.lane_present(self.hub_lane(lane))
+            if present is not None:
+                self.poll_lane(lane, present, eventtime)
+        return wake
+
+    def poll_lane(self, lane: AFCLane, present: bool, eventtime: float) -> None:
+        """Debounce a lane reading and hand a change to AFC."""
+        seen = self.seen.get(lane.name)
+        if seen is None:
+            self.seen[lane.name] = present
+            self.set_presence(lane, present)
+            return
+        if present == seen:
+            self.pending.pop(lane.name, None)
+            return
+        value, count = self.pending.get(lane.name, (present, 0))
+        count = count + 1 if value == present else 1
+        if count < self.stable_polls:
+            self.pending[lane.name] = (present, count)
+            return
+        self.pending.pop(lane.name, None)
+        self.seen[lane.name] = present
+        self.set_presence(lane, present)
+        if (lane.status == AFCLaneState.EJECTING
+            and not present):
+            lane.status = AFCLaneState.NONE
+        try:
+            lane.handle_load_runout(eventtime, present)
+        except Exception:
+            self.logger.error(f"AFC_LaneTagHub: {lane.name} sensor change failed\n"
+                              f"{traceback.format_exc()}")
+
+    # ---- PREP ----
+
+    def system_Test(self, cur_lane: AFCLane, delay: float, assignTcmd: bool,
+                    enable_movement: bool, gcmd: Any = "callback") -> bool:
+        until = self.reactor.monotonic() + CONNECT_WAIT
+        while (not self.connected()
+               and self.reactor.monotonic() < until):
+            self.reactor.pause(self.reactor.monotonic() + 0.5)
+        succeeded = self.connected()
+        if succeeded:
+            msg = self.prep_lane(cur_lane, gcmd)
+        else:
+            msg = "<span class=error--text>HUB NOT CONNECTED</span>"
+        if assignTcmd:
+            self.afc.function.TcmdAssign(cur_lane)
+        if isinstance(cur_lane.map, tuple):
+            cur_lane.map = list(cur_lane.map)
+        self.send_lane_data(cur_lane)
+        cur_lane.do_enable(False)
+        self.logger.info(f"{cur_lane.name} tool cmd: {cur_lane.map_to_string():3} {msg}")
+        cur_lane.set_afc_prep_done()
+        return succeeded
+
+    def prep_lane(self, cur_lane: AFCLane, gcmd: Any = "callback") -> str:
+        present = bool(self.hub.lane_present(self.hub_lane(cur_lane)))
+        self.seen[cur_lane.name] = present
+        self.set_presence(cur_lane, present)
+        # In the toolhead: what AFC saved, if the toolhead sensor agrees
+        in_head = bool(cur_lane.tool_loaded and cur_lane.get_toolhead_pre_sensor_state())
+        if cur_lane.tool_loaded and not in_head:
+            cur_lane.set_tool_unloaded(gcmd=gcmd)
+        if not (present or in_head):
+            if not cur_lane.remember_spool:
+                self.afc.spool.clear_values(cur_lane)
+            self.lane_not_ready(cur_lane, gcmd=gcmd)
+            return "EMPTY READY FOR SPOOL"
+        self.lane_loaded(cur_lane, gcmd=gcmd)
+        cur_lane.status = AFCLaneState.LOADED
+        msg = "<span class=success--text>LOCKED AND LOADED</span>"
+        if in_head:
+            cur_lane.loaded_to_hub = True
+            cur_lane.status = AFCLaneState.TOOLED
+            self.afc.spool.set_active_spool(cur_lane.spool_id)
+            self.lane_tool_loaded(cur_lane, gcmd=gcmd)
+            msg += "<span class=primary--text> in ToolHead</span>"
+            self.printer.send_event("afc:tool_loaded", cur_lane)
+        return msg
+
+    # ---- moves ----
+
+    def fail(self, lane: AFCLane, msg: str, gcmd: Any) -> bool:
+        self.afc.error.handle_lane_failure(lane, msg, pause=self.afc.function.in_print(),
+                                           gcmd=gcmd)
+        return False
+
+    def unit_load_lane(self, cur_lane: AFCLane, cur_extruder: Any,
+                       load_to_gears: bool = False, gcmd: Any = "callback") -> bool:
+        """Load a lane into the toolhead (AFC load_sequence's hook)."""
+        n = self.hub_lane(cur_lane)
+        if not self.connected():
+            return self.fail(cur_lane, "LaneTag Hub not connected", gcmd)
+        if cur_lane.get_toolhead_pre_sensor_state():
+            return self.fail(cur_lane, f"{cur_lane.name}: the toolhead sensor already sees "
+                             "filament; unload it first", gcmd)
+        self.busy = True
+        try:
+            mid = self.hub.move(n, self.load_length)
+            why = self.hub.wait_move(mid, stop_when=cur_lane.get_toolhead_pre_sensor_state,
+                                     timeout_s=60. + self.load_length * 0.2)
+            if why != "sensor":
+                return self.fail(cur_lane, f"{cur_lane.name}: no filament at the toolhead "
+                                 f"sensor after {self.load_length:.0f} mm (move ended: "
+                                 f"{why}). Check the path, or raise load_length.", gcmd)
+            if not load_to_gears:
+                # Into the gears and to the nozzle: the extruder's tool_stn,
+                # with the lane feeding alongside so it isn't pulled dry.
+                stn = getattr(cur_extruder, "tool_stn", 0) or 0
+                if stn > 0:
+                    mid = self.hub.move(n, stn)
+                    self.afc.move_e_pos(stn, cur_extruder.tool_load_speed, "tool stn",
+                                        wait_tool=True)
+                    self.hub.wait_move(mid, timeout_s=30. + stn * 0.2)
+            if self.release_after_load:
+                self.hub.release(n)
+        except HubError as e:
+            return self.fail(cur_lane, f"{cur_lane.name}: load failed: {e}", gcmd)
+        finally:
+            self.busy = False
+        cur_lane.loaded_to_hub = True
+        cur_lane.status = AFCLaneState.TOOL_LOADED
+        self.afc.save_vars()
+        return True
+
+    def unit_unload_lane(self, cur_lane: AFCLane, cur_extruder: Any,
+                         gcmd: Any = "callback") -> bool:
+        """Unload a lane from the toolhead (AFC unload_sequence's hook)."""
+        afc = self.afc
+        n = self.hub_lane(cur_lane)
+        if not self.connected():
+            return self.fail(cur_lane, "LaneTag Hub not connected", gcmd)
+        cur_lane.status = AFCLaneState.TOOL_UNLOADING
+        self.busy = True
+        try:
+            afc.move_e_pos(-2, cur_extruder.tool_unload_speed, "Quick Pull", wait_tool=False)
+            afc.do_tool_cut_tip_form(cur_lane, cur_extruder, gcmd=gcmd)
+            afc.toolhead.wait_moves()
+            stn = getattr(cur_extruder, "tool_stn_unload", 0) or 0
+            if stn > 0:
+                # Free the tip from the gears, then retract with the lane
+                afc.move_e_pos(-stn * 0.5, cur_extruder.tool_unload_speed, "STN unload",
+                               wait_tool=True)
+            mid = self.hub.move(n, -self.load_length)
+            if stn > 0:
+                afc.move_e_pos(-stn, cur_extruder.tool_unload_speed, "STN unload",
+                               wait_tool=False)
+            why = self.hub.wait_move(
+                mid, stop_when=lambda: not cur_lane.get_toolhead_pre_sensor_state(),
+                timeout_s=60. + self.load_length * 0.2)
+            if why != "sensor" and cur_lane.get_toolhead_pre_sensor_state():
+                return self.fail(cur_lane, f"{cur_lane.name}: the toolhead sensor still sees "
+                                 f"filament after the pull-back (move ended: {why})", gcmd)
+            if self.unload_length > 0:
+                mid = self.hub.move(n, -self.unload_length)
+                self.hub.wait_move(mid, timeout_s=60. + self.unload_length * 0.2)
+        except HubError as e:
+            return self.fail(cur_lane, f"{cur_lane.name}: unload failed: {e}", gcmd)
+        finally:
+            self.busy = False
+        if afc.post_unload_macro is not None:
+            self.gcode.run_script_from_command(afc.post_unload_macro)
+        cur_lane.set_tool_unloaded(normal_toolchange=True, gcmd=gcmd)
+        cur_lane.status = AFCLaneState.LOADED if cur_lane.prep_state else AFCLaneState.NONE
+        afc.save_vars()
+        return True
+
+    def eject_lane(self, lane: AFCLane, gcmd: Any = "callback") -> None:
+        """Pull a lane back eject_length and let go of it."""
+        n = self.hub_lane(lane)
+        if not self.connected():
+            self.afc.error.AFC_error("LaneTag Hub not connected", pause=False, gcmd=gcmd)
+            return
+        if not self.hub.lane_present(n):
+            self.logger.info(f"AFC_LaneTagHub: {lane.name} is empty, nothing to eject")
+            return
+        self.busy = True
+        try:
+            if self.eject_length > 0:
+                mid = self.hub.move(n, -self.eject_length)
+                self.hub.wait_move(mid, timeout_s=60. + self.eject_length * 0.2)
+            self.hub.release(n)
+        except HubError as e:
+            self.afc.error.AFC_error(f"{lane.name}: eject failed: {e}", pause=False, gcmd=gcmd)
+            return
+        finally:
+            self.busy = False
+        self.gcode.respond_info(f"AFC_LaneTagHub: {lane.name} - pull the filament out of "
+                                f"hub lane {n}")
+
+    def lane_unload(self, cur_lane: AFCLane, gcmd: Any = "callback") -> bool:
+        self.eject_lane(cur_lane, gcmd=gcmd)
+        return True
+
+    def lane_move(self, cur_lane: AFCLane, distance: float, speed_mode: Any) -> None:
+        """LANE_MOVE: the hub moves the lane (its own speed)."""
+        if not self.connected():
+            self.logger.info("LANE_MOVE: LaneTag Hub not connected")
+            return
+        self.busy = True
+        try:
+            mid = self.hub.move(self.hub_lane(cur_lane), distance)
+            why = self.hub.wait_move(mid, timeout_s=60. + abs(distance) * 0.2)
+            if why != "dist":
+                self.logger.info(f"LANE_MOVE {cur_lane.name}: move ended: {why}")
+        except HubError as e:
+            self.logger.info(f"LANE_MOVE {cur_lane.name}: {e}")
+        finally:
+            self.busy = False
+
+    def prep_load(self, lane: AFCLane, gcmd: Any = "callback") -> None:
+        """The hub loads from its lane itself."""
+
+    def prep_post_load(self, lane: AFCLane, gcmd: Any = "callback") -> None:
+        """The hub loads from its lane itself."""
+
+    def get_lane_reset_command(self, lane: AFCLane, dis: float) -> None:
+        return None
+
+    # ---- calibration: lengths are set in the unit's config ----
+
+    def calibration_lane_message(self) -> str:
+        return ("LaneTag Hub lanes need no AFC calibration: set load_length, "
+                "unload_length and eject_length in [AFC_LaneTagHub]")
+
+    def calibrate_lane(self, cur_lane: AFCLane, tol: float,
+                       gcmd: Any = "callback") -> Tuple[bool, str, int]:
+        return False, self.calibration_lane_message(), 0
+
+    def calibrate_bowden(self, cur_lane: AFCLane, dis: float, tol: float,
+                         gcmd: Any = "callback") -> Tuple[bool, str, int]:
+        return False, self.calibration_lane_message(), 0
+
+    def calibrate_hub(self, cur_lane: AFCLane, tol: float,
+                      gcmd: Any = "callback") -> Tuple[bool, str, int]:
+        return False, self.calibration_lane_message(), 0
+
+    def calibrate_td1(self, cur_lane: AFCLane, dis: float, tol: float,
+                      gcmd: Any = "callback") -> Tuple[bool, str, int]:
+        return False, "TD-1 is not supported on LaneTag Hub lanes", 0
+
+    def select_lane(self, lane: AFCLane, sel_dir: bool = False,
+                    disable_selector: bool = False, *,
+                    gcmd: Any = "callback") -> Tuple[bool, int]:
+        return True, 0
+
+    def return_to_home(self, prep: bool = False, *, gcmd: Any = "callback") -> bool:
+        return True
+
+    def check_runout(self, cur_lane: AFCLane) -> bool:
+        return (bool(self.afc_runout)
+                and cur_lane.name == self.afc.function.get_current_lane()
+                and self.afc.function.is_printing()
+                and cur_lane.status not in (AFCLaneState.EJECTING, AFCLaneState.CALIBRATING))
+
+    def get_status(self, eventtime: Optional[float] = None) -> Dict[str, Any]:
+        st = super().get_status(eventtime)
+        st["hub_connected"] = self.connected()
+        return st
+
+
+def load_config_prefix(config: ConfigWrapper) -> afcLaneTagHub:
+    return afcLaneTagHub(config)

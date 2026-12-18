@@ -1,0 +1,381 @@
+"""Tests of AFC_LaneTagHub.py against small fakes of AFC and the hub
+(no Klipper, no AFC needed): python3 -m unittest discover tests"""
+import os
+import sys
+import types
+import unittest
+
+ROOT = os.path.join(os.path.dirname(__file__), "..")
+sys.path.insert(0, ROOT)
+
+# ---- fakes of the AFC modules the unit imports ----------------------------
+extras = types.ModuleType("extras")
+extras.__path__ = []
+sys.modules["extras"] = extras
+
+utils = types.ModuleType("extras.AFC_utils")
+utils.ERROR_STR = "{import_lib}: {trace}"
+sys.modules["extras.AFC_utils"] = utils
+
+
+class AFCLaneState:
+    NONE = "None"
+    LOADED = "Loaded"
+    TOOLED = "Tooled"
+    TOOL_LOADED = "Tool Loaded"
+    TOOL_UNLOADING = "Tool Unloading"
+    EJECTING = "Ejecting"
+    CALIBRATING = "Calibrating"
+
+
+lane_mod = types.ModuleType("extras.AFC_lane")
+lane_mod.AFCLaneState = AFCLaneState
+lane_mod.ONLY_LOAD_TYPES = []
+lane_mod.EXCLUDE_TYPES = []
+sys.modules["extras.AFC_lane"] = lane_mod
+
+
+class afcUnit:
+    def __init__(self, config):
+        self.printer = config.printer
+        self.reactor = config.printer.reactor
+        self.afc = config.printer.afc
+        self.gcode = config.printer.gcode
+        self.logger = config.printer.logger
+        self.name = config.name
+        self.lanes = {}
+        self.events = []
+
+    def handle_connect(self):
+        pass
+
+    def handle_ready(self):
+        pass
+
+    def get_status(self, eventtime=None):
+        return {}
+
+    def lane_loaded(self, lane, force=False, *, gcmd=None):
+        self.events.append(("lane_loaded", lane.name))
+
+    def lane_not_ready(self, lane, gcmd=None):
+        self.events.append(("lane_not_ready", lane.name))
+
+    def lane_tool_loaded(self, lane, gcmd=None):
+        self.events.append(("lane_tool_loaded", lane.name))
+
+
+unit_mod = types.ModuleType("extras.AFC_unit")
+unit_mod.afcUnit = afcUnit
+unit_mod.SENSORLESS_UNITS = []
+sys.modules["extras.AFC_unit"] = unit_mod
+
+import lanetag_hub  # noqa: E402
+sys.modules["extras.lanetag_hub"] = lanetag_hub
+import AFC_LaneTagHub as unitmod  # noqa: E402
+
+
+# ---- the simulated hub, filament path and AFC ------------------------------
+class Path:
+    """One lane's strand: position in mm past the lane's rest point; the
+    toolhead sensor sits at `sensor_at`."""
+
+    def __init__(self, sensor_at=800.):
+        self.sensor_at = sensor_at
+        self.pos = {}
+
+    def sensor(self):
+        return any(p >= self.sensor_at for p in self.pos.values())
+
+
+class FakeHub:
+    def __init__(self, path):
+        self.path = path
+        self.connected = True
+        self.present = {5: True, 6: False}
+        self.log = []
+        self.moves = {}
+        self.next_id = 1
+        self.refuse = None
+
+    def lane_present(self, n):
+        return self.present.get(n)
+
+    def move(self, n, d, v=None, timeout_s=None):
+        if self.refuse:
+            raise lanetag_hub.HubError(self.refuse)
+        self.log.append(("move", n, d))
+        mid = self.next_id
+        self.next_id += 1
+        self.moves[mid] = [n, d, 0.]
+        return mid
+
+    def wait_move(self, mid, stop_when=None, timeout_s=None, poll_s=0.05):
+        n, d, done = self.moves[mid]
+        step = 5. if d > 0 else -5.
+        while abs(done) < abs(d):
+            if stop_when is not None and stop_when():
+                self.log.append(("stopped", n, round(done)))
+                return "sensor"
+            done += step
+            self.path.pos[n] = self.path.pos.get(n, 0.) + step
+        return "dist"
+
+    def stop(self, n=None):
+        self.log.append(("stop", n))
+
+    def release(self, n):
+        self.log.append(("release", n))
+
+
+class Lane:
+    def __init__(self, name, index, path):
+        self.name = name
+        self.fullname = "AFC_lane " + name
+        self.index = index
+        self.path = path
+        self.tool_loaded = False
+        self.status = AFCLaneState.NONE
+        self.prep_state = False
+        self._load_state = False
+        self.loaded_to_hub = False
+        self.map = ("T0",)
+        self.remember_spool = True
+        self.spool_id = None
+        self.runouts = []
+
+    def get_toolhead_pre_sensor_state(self):
+        return self.path.sensor()
+
+    def set_tool_unloaded(self, normal_toolchange=False, gcmd=None):
+        self.tool_loaded = False
+
+    def handle_load_runout(self, eventtime, present):
+        self.runouts.append(present)
+
+    def map_to_string(self):
+        return "T0"
+
+    def do_enable(self, on):
+        pass
+
+    def set_afc_prep_done(self):
+        self._afc_prep_done = True
+
+    def send_lane_data(self):
+        pass
+
+
+class Extruder:
+    tool_stn = 40.
+    tool_stn_unload = 30.
+    tool_load_speed = 25.
+    tool_unload_speed = 25.
+
+
+class AFC:
+    def __init__(self, path, lane_no=5):
+        self.path = path
+        self.lane_no = lane_no
+        self.e = []
+        self.failures = []
+        self.post_unload_macro = None
+        self.current_state = "Idle"
+        afc = self
+
+        class Err:
+            def handle_lane_failure(self, lane, msg, pause=False, gcmd=None):
+                afc.failures.append(msg)
+
+            def AFC_error(self, msg, pause=False, gcmd=None):
+                afc.failures.append(msg)
+
+        class Fn:
+            def in_print(self):
+                return False
+
+            def TcmdAssign(self, lane):
+                pass
+
+        class Toolhead:
+            def wait_moves(self):
+                pass
+
+        self.error = Err()
+        self.function = Fn()
+        self.toolhead = Toolhead()
+
+    def move_e_pos(self, amount, speed, log="", wait_tool=False):
+        self.e.append(amount)
+        # the extruder moves the strand of the lane that is in it
+        self.path.pos[self.lane_no] = self.path.pos.get(self.lane_no, 0.) + amount
+
+    def do_tool_cut_tip_form(self, lane, extruder, gcmd=None):
+        self.e.append("cut")
+
+    def save_vars(self):
+        pass
+
+
+class Printer:
+    def __init__(self, afc, hub):
+        self.afc = afc
+        self.objs = {"lanetag_hub": hub}
+        self.gcode = types.SimpleNamespace(respond_info=lambda s: None,
+                                           run_script_from_command=lambda s: None)
+        self.logger = types.SimpleNamespace(info=lambda s: None, error=lambda s: None)
+        self.reactor = types.SimpleNamespace(monotonic=lambda: 0.,
+                                             pause=lambda t: None,
+                                             register_timer=lambda f, t: None)
+
+    def lookup_object(self, name, default=None):
+        return self.objs.get(name, default)
+
+
+class Config:
+    def __init__(self, printer, opts=None):
+        self.printer = printer
+        self.name = "Hub"
+        self.opts = opts or {}
+
+    def get(self, k, default=None):
+        return self.opts.get(k, default)
+
+    def getfloat(self, k, default=None, **kw):
+        return float(self.opts.get(k, default))
+
+    def getint(self, k, default=None, **kw):
+        return int(self.opts.get(k, default))
+
+    def getboolean(self, k, default=None):
+        return self.opts.get(k, default)
+
+    def getsection(self, name):
+        raise KeyError(name)
+
+
+def rig(sensor_at=800., opts=None):
+    path = Path(sensor_at)
+    hub = FakeHub(path)
+    afc = AFC(path)
+    unit = unitmod.afcLaneTagHub(Config(Printer(afc, hub), opts))
+    lane = Lane("lane5", 5, path)
+    unit.lanes = {"lane5": lane}
+    unit.handle_connect()
+    return unit, hub, afc, lane, path
+
+
+class Unit(unittest.TestCase):
+    def test_types_registered(self):
+        self.assertIn("LaneTagHub", lane_mod.ONLY_LOAD_TYPES)
+        self.assertIn("LaneTagHub", unit_mod.SENSORLESS_UNITS)
+
+    def test_bad_lane_number(self):
+        path = Path()
+        unit = unitmod.afcLaneTagHub(Config(Printer(AFC(path), FakeHub(path))))
+        unit.lanes = {"x": Lane("x", 0, path)}
+        with self.assertRaises(Exception):
+            unit.handle_connect()
+
+    def test_load_to_sensor_then_stn_then_release(self):
+        unit, hub, afc, lane, path = rig(sensor_at=800.)
+        self.assertTrue(unit.unit_load_lane(lane, Extruder()))
+        self.assertEqual(hub.log[0], ("move", 5, 1500.))
+        self.assertEqual(hub.log[1], ("stopped", 5, 800))
+        self.assertIn(("move", 5, 40.), hub.log)            # lane feeds with tool_stn
+        self.assertEqual(afc.e, [40.])
+        self.assertEqual(hub.log[-1], ("release", 5))
+        self.assertEqual(lane.status, AFCLaneState.TOOL_LOADED)
+        self.assertEqual(afc.failures, [])
+
+    def test_load_without_sensor_fails(self):
+        unit, hub, afc, lane, path = rig(sensor_at=5000.)
+        self.assertFalse(unit.unit_load_lane(lane, Extruder()))
+        self.assertIn("no filament at the toolhead", afc.failures[0])
+        self.assertNotIn(("release", 5), hub.log)
+
+    def test_load_refused_when_toolhead_full(self):
+        unit, hub, afc, lane, path = rig()
+        path.pos[6] = 900.                                  # another strand in it
+        self.assertFalse(unit.unit_load_lane(lane, Extruder()))
+        self.assertEqual(hub.log, [])
+
+    def test_load_to_gears_skips_stn(self):
+        unit, hub, afc, lane, path = rig()
+        self.assertTrue(unit.unit_load_lane(lane, Extruder(), load_to_gears=True))
+        self.assertEqual(afc.e, [])
+
+    def test_hub_error_is_a_lane_failure(self):
+        unit, hub, afc, lane, path = rig()
+        hub.refuse = "MOVE: empty no filament in lane 5"
+        self.assertFalse(unit.unit_load_lane(lane, Extruder()))
+        self.assertIn("empty", afc.failures[0])
+        self.assertFalse(unit.busy)
+
+    def test_unload_pulls_until_clear_then_unload_length(self):
+        unit, hub, afc, lane, path = rig(opts={"unload_length": 120})
+        unit.unit_load_lane(lane, Extruder())
+        hub.log.clear()
+        afc.e.clear()
+        lane.tool_loaded = True
+        lane.prep_state = True
+        self.assertTrue(unit.unit_unload_lane(lane, Extruder()))
+        self.assertEqual(afc.e[:3], [-2, "cut", -15.])     # quick pull, cut, stn/2
+        self.assertEqual(hub.log[0], ("move", 5, -1500.))
+        self.assertEqual(hub.log[1][0], "stopped")         # sensor cleared
+        self.assertEqual(hub.log[2], ("move", 5, -120.))
+        self.assertFalse(path.sensor())
+        self.assertFalse(lane.tool_loaded)
+        self.assertEqual(lane.status, AFCLaneState.LOADED)
+
+    def test_eject(self):
+        unit, hub, afc, lane, path = rig(opts={"eject_length": 250})
+        unit.eject_lane(lane)
+        self.assertEqual(hub.log, [("move", 5, -250.), ("release", 5)])
+        hub.log.clear()
+        hub.present[5] = False
+        unit.eject_lane(lane)
+        self.assertEqual(hub.log, [])                       # empty: nothing to do
+
+    def test_presence_debounced_to_afc(self):
+        unit, hub, afc, lane, path = rig()
+        lane._afc_prep_done = True
+        unit.poll(0.)                                       # first reading: no event
+        self.assertEqual(lane.runouts, [])
+        self.assertTrue(lane.prep_state)
+        hub.present[5] = False
+        unit.poll(0.)
+        self.assertEqual(lane.runouts, [])                  # one reading: not yet
+        unit.poll(0.)
+        self.assertEqual(lane.runouts, [False])             # stable_polls 2
+        self.assertFalse(lane.prep_state)
+
+    def test_poll_waits_while_busy_or_disconnected(self):
+        unit, hub, afc, lane, path = rig()
+        lane._afc_prep_done = True
+        unit.poll(0.)
+        hub.present[5] = False
+        unit.busy = True
+        unit.poll(0.)
+        unit.poll(0.)
+        self.assertEqual(lane.runouts, [])
+        unit.busy = False
+        hub.connected = False
+        unit.poll(0.)
+        unit.poll(0.)
+        self.assertEqual(lane.runouts, [])
+
+    def test_prep(self):
+        unit, hub, afc, lane, path = rig()
+        self.assertTrue(unit.system_Test(lane, 0, False, False))
+        self.assertIn(("lane_loaded", "lane5"), unit.events)
+        self.assertEqual(lane.status, AFCLaneState.LOADED)
+        hub.present[5] = False
+        lane2 = Lane("lane5", 5, path)
+        unit.lanes = {"lane5": lane2}
+        unit.system_Test(lane2, 0, False, False)
+        self.assertIn(("lane_not_ready", "lane5"), unit.events)
+
+
+if __name__ == "__main__":
+    unittest.main()
