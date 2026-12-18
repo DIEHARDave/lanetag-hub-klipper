@@ -59,7 +59,8 @@ CHANNEL_ACTIVITY = {7: "clamped", 10: "loading", 11: "loading",
 # Host-tracked progress (printer.ifs operation, phase): the command that
 # runs and the step of its choreography. activity/activity_channel come from
 # the step too while the board itself reads ready (MCU mode always does).
-# IFS_RELEASE counts as "select"; an auto-refill's pre-feed and swap as
+# IFS_RELEASE and IFS_UNLOCK count as "select"; an auto-refill's pre-feed
+# and swap as
 # "refill".
 OPERATIONS = ("load", "unload", "swap", "eject", "prefeed", "refill", "tune",
               "select", "feed", "retract")
@@ -704,7 +705,7 @@ class IFS:
         # the shape FX publishes and HelixScreen reads.
         self.printer.add_object('ifs_materials', IfsMaterials(self))
         for cmd in ("IFS_SEND", "IFS_STATUS", "IFS_SELECT", "IFS_FEED",
-                    "IFS_RETRACT", "IFS_RELEASE", "IFS_RESET",
+                    "IFS_RETRACT", "IFS_RELEASE", "IFS_UNLOCK", "IFS_RESET",
                     "IFS_RESET_DRIVER", "IFS_STOP", "IFS_SET_CURRENT",
                     "IFS_SWAP", "IFS_LOAD", "IFS_UNLOAD", "IFS_EJECT",
                     "IFS_MAP_TOOL", "IFS_SET_CHANNEL", "IFS_SET_COLOR",
@@ -2553,10 +2554,36 @@ class IFS:
             self._unload_start(chan, length, speed)
             self._wait_ready(self.unload_timeout, "retract channel %d" % chan)
         self._run_runout_off(retract, op="retract", target=chan)
-    cmd_IFS_RELEASE_help = "Release a channel's filament path"
+    cmd_IFS_RELEASE_help = ("Release a channel so its filament can be pulled"
+                            " out by hand (F39, then F18 unlocks the lanes)")
     def cmd_IFS_RELEASE(self, gcmd):
         chan = self._get_channel(gcmd)
-        self._run(self._release, chan, op="select", target=chan)
+        def release():
+            self._release(chan)
+            if not self.is_mcu_mode:     # MCU mode: _release frees it
+                self._unlock()
+        self._run(release, op="select", target=chan)
+    cmd_IFS_UNLOCK_help = ("Unlock every lane so filament can be pulled out by"
+                           " hand (F18)")
+    def cmd_IFS_UNLOCK(self, gcmd):
+        self._run(self._unlock, op="select")
+    def _unlock(self):
+        """Free every lane for pulling by hand. Stock firmware: F39 answers
+        "release" but leaves the lane clamped (seen on a 3.0.7 IFS: the
+        state never left ready); F18 moves the switch off the lanes, as
+        Zmod's IFS_UNLOCK does after an unload (state 3 at once, ready
+        again after ~5 s). MCU mode: both motors off, the selector homes
+        again before its next move."""
+        if self.is_mcu_mode:
+            self.gcode.run_script_from_command(
+                "MANUAL_STEPPER STEPPER=%s ENABLE=0" % (self.selector_name,))
+            self.gcode.run_script_from_command(
+                "MANUAL_STEPPER STEPPER=%s ENABLE=0" % (self.feeder_name,))
+            self.selector_homed = False
+            self.mcu_selected = 0
+            return
+        self._command("F18")
+        self._wait_ready(self.release_timeout, "unlock lanes")
     def _reset(self):
         """IFS_RESET / IFS_RESET_DRIVER: MCU mode both motors off (the
         selector homes again before its next move), else F15 and a fresh
