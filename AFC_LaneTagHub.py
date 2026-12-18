@@ -92,7 +92,7 @@ class afcLaneTagHub(afcUnit):
         # AFC's runout on an empty lane while printing (the hub's lane sensor)
         self.afc_runout = config.getboolean("afc_runout", True)
 
-        self.hub: Any = None
+        self.link: Any = None             # the [lanetag_hub] object (self.hub is AFC's hub name)
         self.lane_of: Dict[str, int] = {}
         self.seen: Dict[str, bool] = {}
         self.pending: Dict[str, Tuple[bool, int]] = {}
@@ -122,8 +122,8 @@ class afcLaneTagHub(afcUnit):
 
     def handle_connect(self) -> None:
         super().handle_connect()
-        self.hub = self.printer.lookup_object(self.hub_name, None)
-        if self.hub is None:
+        self.link = self.printer.lookup_object(self.hub_name, None)
+        if self.link is None:
             raise error(f"[AFC_LaneTagHub {self.name}]: no [{self.hub_name}] section "
                         "(lanetag_hub.py) for the hub; set lanetag_hub: if it has another name")
         for lane in self.lanes.values():
@@ -146,7 +146,7 @@ class afcLaneTagHub(afcUnit):
         return self.lane_of.get(lane.name, getattr(lane, "index", 0))
 
     def connected(self) -> bool:
-        return bool(self.hub is not None and self.hub.connected)
+        return bool(self.link is not None and self.link.connected)
 
     def prepped(self) -> bool:
         return (bool(self.lanes)
@@ -178,7 +178,7 @@ class afcLaneTagHub(afcUnit):
             or self.afc.current_state not in ("Idle", None)):
             return wake
         for lane in self.lanes.values():
-            present = self.hub.lane_present(self.hub_lane(lane))
+            present = self.link.lane_present(self.hub_lane(lane))
             if present is not None:
                 self.poll_lane(lane, present, eventtime)
         return wake
@@ -234,7 +234,7 @@ class afcLaneTagHub(afcUnit):
         return succeeded
 
     def prep_lane(self, cur_lane: AFCLane, gcmd: Any = "callback") -> str:
-        present = bool(self.hub.lane_present(self.hub_lane(cur_lane)))
+        present = bool(self.link.lane_present(self.hub_lane(cur_lane)))
         self.seen[cur_lane.name] = present
         self.set_presence(cur_lane, present)
         # In the toolhead: what AFC saved, if the toolhead sensor agrees
@@ -276,8 +276,8 @@ class afcLaneTagHub(afcUnit):
                              "filament; unload it first", gcmd)
         self.busy = True
         try:
-            mid = self.hub.move(n, self.load_length)
-            why = self.hub.wait_move(mid, stop_when=cur_lane.get_toolhead_pre_sensor_state,
+            mid = self.link.move(n, self.load_length)
+            why = self.link.wait_move(mid, stop_when=cur_lane.get_toolhead_pre_sensor_state,
                                      timeout_s=60. + self.load_length * 0.2)
             if why != "sensor":
                 return self.fail(cur_lane, f"{cur_lane.name}: no filament at the toolhead "
@@ -288,12 +288,12 @@ class afcLaneTagHub(afcUnit):
                 # with the lane feeding alongside so it isn't pulled dry.
                 stn = getattr(cur_extruder, "tool_stn", 0) or 0
                 if stn > 0:
-                    mid = self.hub.move(n, stn)
+                    mid = self.link.move(n, stn)
                     self.afc.move_e_pos(stn, cur_extruder.tool_load_speed, "tool stn",
                                         wait_tool=True)
-                    self.hub.wait_move(mid, timeout_s=30. + stn * 0.2)
+                    self.link.wait_move(mid, timeout_s=30. + stn * 0.2)
             if self.release_after_load:
-                self.hub.release(n)
+                self.link.release(n)
         except HubError as e:
             return self.fail(cur_lane, f"{cur_lane.name}: load failed: {e}", gcmd)
         finally:
@@ -321,19 +321,19 @@ class afcLaneTagHub(afcUnit):
                 # Free the tip from the gears, then retract with the lane
                 afc.move_e_pos(-stn * 0.5, cur_extruder.tool_unload_speed, "STN unload",
                                wait_tool=True)
-            mid = self.hub.move(n, -self.load_length)
+            mid = self.link.move(n, -self.load_length)
             if stn > 0:
                 afc.move_e_pos(-stn, cur_extruder.tool_unload_speed, "STN unload",
                                wait_tool=False)
-            why = self.hub.wait_move(
+            why = self.link.wait_move(
                 mid, stop_when=lambda: not cur_lane.get_toolhead_pre_sensor_state(),
                 timeout_s=60. + self.load_length * 0.2)
             if why != "sensor" and cur_lane.get_toolhead_pre_sensor_state():
                 return self.fail(cur_lane, f"{cur_lane.name}: the toolhead sensor still sees "
                                  f"filament after the pull-back (move ended: {why})", gcmd)
             if self.unload_length > 0:
-                mid = self.hub.move(n, -self.unload_length)
-                self.hub.wait_move(mid, timeout_s=60. + self.unload_length * 0.2)
+                mid = self.link.move(n, -self.unload_length)
+                self.link.wait_move(mid, timeout_s=60. + self.unload_length * 0.2)
         except HubError as e:
             return self.fail(cur_lane, f"{cur_lane.name}: unload failed: {e}", gcmd)
         finally:
@@ -351,15 +351,15 @@ class afcLaneTagHub(afcUnit):
         if not self.connected():
             self.afc.error.AFC_error("LaneTag Hub not connected", pause=False, gcmd=gcmd)
             return
-        if not self.hub.lane_present(n):
+        if not self.link.lane_present(n):
             self.logger.info(f"AFC_LaneTagHub: {lane.name} is empty, nothing to eject")
             return
         self.busy = True
         try:
             if self.eject_length > 0:
-                mid = self.hub.move(n, -self.eject_length)
-                self.hub.wait_move(mid, timeout_s=60. + self.eject_length * 0.2)
-            self.hub.release(n)
+                mid = self.link.move(n, -self.eject_length)
+                self.link.wait_move(mid, timeout_s=60. + self.eject_length * 0.2)
+            self.link.release(n)
         except HubError as e:
             self.afc.error.AFC_error(f"{lane.name}: eject failed: {e}", pause=False, gcmd=gcmd)
             return
@@ -379,8 +379,8 @@ class afcLaneTagHub(afcUnit):
             return
         self.busy = True
         try:
-            mid = self.hub.move(self.hub_lane(cur_lane), distance)
-            why = self.hub.wait_move(mid, timeout_s=60. + abs(distance) * 0.2)
+            mid = self.link.move(self.hub_lane(cur_lane), distance)
+            why = self.link.wait_move(mid, timeout_s=60. + abs(distance) * 0.2)
             if why != "dist":
                 self.logger.info(f"LANE_MOVE {cur_lane.name}: move ended: {why}")
         except HubError as e:

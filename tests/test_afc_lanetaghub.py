@@ -45,9 +45,13 @@ class afcUnit:
         self.name = config.name
         self.lanes = {}
         self.events = []
+        self.hub = config.get("hub", None)       # AFC's hub name, as AFC_unit reads it
+        self.hub_obj = None
 
     def handle_connect(self):
-        pass
+        # As AFC_unit: the lanes take hub_obj from here; a lost name breaks them
+        if self.hub is not None:
+            self.hub_obj = self.printer.lookup_object("AFC_hub {}".format(self.hub))
 
     def handle_ready(self):
         pass
@@ -220,7 +224,7 @@ class AFC:
 class Printer:
     def __init__(self, afc, hub):
         self.afc = afc
-        self.objs = {"lanetag_hub": hub}
+        self.objs = {"lanetag_hub": hub, "AFC_hub Hub": types.SimpleNamespace(name="Hub")}
         self.gcode = types.SimpleNamespace(respond_info=lambda s: None,
                                            run_script_from_command=lambda s: None)
         self.logger = types.SimpleNamespace(info=lambda s: None, error=lambda s: None)
@@ -258,7 +262,7 @@ def rig(sensor_at=800., opts=None):
     path = Path(sensor_at)
     hub = FakeHub(path)
     afc = AFC(path)
-    unit = unitmod.afcLaneTagHub(Config(Printer(afc, hub), opts))
+    unit = unitmod.afcLaneTagHub(Config(Printer(afc, hub), dict({"hub": "Hub"}, **(opts or {}))))
     lane = Lane("lane5", 5, path)
     unit.lanes = {"lane5": lane}
     unit.handle_connect()
@@ -304,6 +308,13 @@ class Unit(unittest.TestCase):
         unit, hub, afc, lane, path = rig()
         self.assertTrue(unit.unit_load_lane(lane, Extruder(), load_to_gears=True))
         self.assertEqual(afc.e, [])
+
+    def test_keeps_afc_hub(self):
+        # The unit's own `hub:` (AFC's hub) must survive: AFC's lanes read hub_obj
+        unit, hub, afc, lane, path = rig()
+        self.assertEqual(unit.hub, "Hub")
+        self.assertIsNotNone(unit.hub_obj)
+        self.assertEqual(unit.hub_obj.name, "Hub")
 
     def test_hub_error_is_a_lane_failure(self):
         unit, hub, afc, lane, path = rig()
