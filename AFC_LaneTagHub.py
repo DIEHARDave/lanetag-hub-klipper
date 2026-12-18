@@ -67,6 +67,7 @@ except:
 HUB_TYPE = "LaneTagHub"
 MAX_LANES = 16
 CONNECT_WAIT = 30.0     # seconds PREP waits for the hub
+GRIP_SETTLE = 1.0       # seconds before the lane position after the reach
 
 # One presence sensor per lane and no AFC lane motor, like the IFS
 for _type_list in (afc_lane_module.ONLY_LOAD_TYPES, afc_lane_module.EXCLUDE_TYPES,
@@ -91,6 +92,11 @@ class afcLaneTagHub(afcUnit):
         # toolhead sensor, in steps, at most this far.
         self.reach_length = config.getfloat("reach_length", 50., minval=0.)
         self.reach_step = config.getfloat("reach_step", 5., above=0.)
+        # The unit as the toolhead sensor's backup: after the reach, a lane
+        # whose unit measures it (a BMCU's distance counter) and that
+        # followed the extruder at least this share of the reach is in the
+        # gears, sensor or not (the load goes on, with a warning). 0 = off.
+        self.grip_follow = config.getfloat("grip_follow", 0.6, minval=0., maxval=1.)
         self.poll_interval = config.getfloat("poll_interval", 0.5, minval=0.1)
         # Readings a lane must hold before AFC hears of a change
         self.stable_polls = config.getint("stable_polls", 2, minval=1)
@@ -291,7 +297,7 @@ class afcLaneTagHub(afcUnit):
             assisted = why == "dist" and self.reach_length > 0
             if assisted:
                 why = self.reach_sensor(cur_lane, cur_extruder)
-            if why != "sensor":
+            if why not in ("sensor", "grip"):
                 return self.fail(cur_lane, f"{cur_lane.name}: no filament at the toolhead "
                                  f"sensor after {self.load_length:.0f} mm (move ended: "
                                  f"{why}). Check the path, or raise load_length.", gcmd)
@@ -323,6 +329,8 @@ class afcLaneTagHub(afcUnit):
         pull it on with the extruder until the sensor sees it. The unit
         assists (a BMCU feeds as the extruder pulls)."""
         speed = getattr(cur_extruder, "tool_load_speed", 25.) or 25.
+        n = self.hub_lane(cur_lane)
+        start = self.lane_pos(n)
         done = 0.
         while done < self.reach_length:
             if cur_lane.get_toolhead_pre_sensor_state():
@@ -330,8 +338,29 @@ class afcLaneTagHub(afcUnit):
             step = min(self.reach_step, self.reach_length - done)
             self.afc.move_e_pos(step, speed, "reach sensor", wait_tool=True)
             done += step
-        return "sensor" if cur_lane.get_toolhead_pre_sensor_state() else \
-            f"dist, then {done:.0f} mm of extruder"
+        if cur_lane.get_toolhead_pre_sensor_state():
+            return "sensor"
+        why = f"dist, then {done:.0f} mm of extruder"
+        if start is None or self.grip_follow <= 0:
+            return why
+        self.reactor.pause(self.reactor.monotonic() + GRIP_SETTLE)  # a fresh reading
+        end = self.lane_pos(n)
+        followed = abs(end - start) if end is not None else 0.
+        if followed >= self.grip_follow * done:
+            msg = (f"AFC_LaneTagHub: {cur_lane.name}: the toolhead sensor did not see the "
+                   f"filament, but the lane followed {followed:.0f} of {done:.0f} mm of "
+                   f"extruder: it is in the gears, loading on. Check the toolhead sensor.")
+            self.logger.info(msg)
+            self.gcode.respond_info(msg)
+            return "grip"
+        return why + f" (the lane followed {followed:.0f} mm)"
+
+    def lane_pos(self, n: int) -> Optional[float]:
+        """The lane's position from its unit (mm), None if it has none."""
+        try:
+            return self.link.lane_pos(n)
+        except (HubError, AttributeError):
+            return None
 
     def unit_unload_lane(self, cur_lane: AFCLane, cur_extruder: Any,
                          gcmd: Any = "callback") -> bool:

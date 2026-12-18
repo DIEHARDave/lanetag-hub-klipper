@@ -82,6 +82,29 @@ class Proto(unittest.TestCase):
         self.assertFalse(lh.LaneSensor(Hub, 9).get_status()["filament_detected"])
 
 
+class LanePos(unittest.TestCase):
+    def rig(self, line):
+        hub = lh.LaneTagHub.__new__(lh.LaneTagHub)
+        hub.proto = lh.HubProtocol(lambda s: None)
+        hub.proto.feed("@LANE n=5 unit=2 state=idle present=1 move=0 pos=3000.0")
+
+        def request(req):
+            self.assertEqual(req, "STATUS lane=5")
+            if line:
+                hub.proto.feed(line)
+            return {}
+        hub.request = request
+        return hub
+
+    def test_fresh_pos(self):
+        hub = self.rig("@LANE n=5 unit=2 state=idle present=1 move=0 pos=3041.5")
+        self.assertEqual(hub.lane_pos(5), 3041.5)
+
+    def test_no_pos_is_none_not_stale(self):
+        hub = self.rig("@LANE n=5 unit=2 state=idle present=1 move=0")
+        self.assertIsNone(hub.lane_pos(5))
+
+
 if __name__ == "__main__":
     unittest.main()
 

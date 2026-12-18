@@ -88,9 +88,11 @@ class Path:
         self.sensor_at = sensor_at
         self.gears_at = gears_at        # a lane's feed stops here (a BMCU)
         self.pos = {}
+        self.dead = False               # the sensor never sees filament (T1)
+        self.slips = False              # the extruder's gears don't grip
 
     def sensor(self):
-        return any(p >= self.sensor_at for p in self.pos.values())
+        return not self.dead and any(p >= self.sensor_at for p in self.pos.values())
 
 
 class FakeHub:
@@ -102,6 +104,10 @@ class FakeHub:
         self.moves = {}
         self.next_id = 1
         self.refuse = None
+        self.measures = False           # the unit reports lane positions (BMCU)
+
+    def lane_pos(self, n):
+        return self.path.pos.get(n, 0.) if self.measures else None
 
     def lane_present(self, n):
         return self.present.get(n)
@@ -216,7 +222,8 @@ class AFC:
     def move_e_pos(self, amount, speed, log="", wait_tool=False):
         self.e.append(amount)
         # the extruder moves the strand of the lane that is in it
-        self.path.pos[self.lane_no] = self.path.pos.get(self.lane_no, 0.) + amount
+        if not self.path.slips:
+            self.path.pos[self.lane_no] = self.path.pos.get(self.lane_no, 0.) + amount
 
     def do_tool_cut_tip_form(self, lane, extruder, gcmd=None):
         self.e.append("cut")
@@ -313,6 +320,37 @@ class Unit(unittest.TestCase):
         self.assertNotIn(("move", 5, 40.), hub.log)         # the unit assists, no feed
         self.assertEqual(hub.log[-1], ("release", 5))
         self.assertEqual(afc.failures, [])
+
+    def dead_sensor_rig(self, measures=True, opts=None):
+        unit, hub, afc, lane, path = rig(sensor_at=818., gears_at=800., opts=opts)
+        path.dead = True
+        hub.measures = measures
+        return unit, hub, afc, lane, path
+
+    def test_unit_backs_up_a_dead_sensor(self):
+        # T1: the switch reads empty with the strand in it; the BMCU's
+        # counter followed the extruder, so the strand is in the gears
+        unit, hub, afc, lane, path = self.dead_sensor_rig()
+        self.assertTrue(unit.unit_load_lane(lane, Extruder()))
+        self.assertEqual(afc.e, [5.] * 10 + [40.])
+        self.assertEqual(hub.log[-1], ("release", 5))
+        self.assertEqual(afc.failures, [])
+
+    def test_backup_needs_the_lane_to_follow(self):
+        unit, hub, afc, lane, path = self.dead_sensor_rig()
+        path.slips = True                   # the gears never bite
+        self.assertFalse(unit.unit_load_lane(lane, Extruder()))
+        self.assertIn("followed 0 mm", afc.failures[0])
+        self.assertNotIn(40., afc.e)        # no tool_stn
+
+    def test_backup_needs_a_measuring_unit(self):
+        unit, hub, afc, lane, path = self.dead_sensor_rig(measures=False)
+        self.assertFalse(unit.unit_load_lane(lane, Extruder()))
+        self.assertNotIn("followed", afc.failures[0])
+
+    def test_backup_off(self):
+        unit, hub, afc, lane, path = self.dead_sensor_rig(opts={"grip_follow": 0.})
+        self.assertFalse(unit.unit_load_lane(lane, Extruder()))
 
     def test_reach_off(self):
         unit, hub, afc, lane, path = rig(sensor_at=818., gears_at=800.,

@@ -272,6 +272,16 @@ class LaneTagHub:
     def lane_state(self, lane):
         return self.proto.lanes.get(lane, {}).get("state")
 
+    def lane_pos(self, lane):
+        """The lane's live position in mm from its unit (a BMCU's distance
+        counter), read now; None if the unit doesn't measure it."""
+        f = self.proto.lanes.get(lane)
+        if f is not None:
+            f.pop("pos", None)
+        self.request("STATUS lane=%d" % lane)
+        pos = self.proto.lanes.get(lane, {}).get("pos")
+        return float(pos) if isinstance(pos, (int, float)) else None
+
     def move(self, lane, d, v=None, timeout_s=None):
         """Start a lane move (d > 0 feeds, d < 0 pulls); returns its id.
         Raises HubError when the hub refuses it."""
