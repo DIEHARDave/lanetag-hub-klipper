@@ -89,7 +89,10 @@ What it does, asking first where it changes your files:
    so `git pull` here updates them. A file of that name that isn't a link to
    this folder (Kiln's own `ifs.py`) is left alone.
 3. Writes **`lanetag_hub_ifs.cfg`** (the `[ifs]` section) with the hub's port,
-   which it finds by asking each free USB serial port for `Z2`, and adds
+   which it finds among the free USB serial ports whose USB name is
+   "LaneTag Hub" (hub firmware on an RP2040, RP2350, XIAO SAMD21 or
+   ESP32-S3; nothing else is sent a byte; for an ESP32-C3 hub run
+   `tools/find_hub.py /dev/ttyACM0` or set `serial:` yourself), and adds
    `[include lanetag_hub_ifs.cfg]` to your printer config. With AFC, also
    **`AFC/AFC_IFS_hub.cfg`**: the IFS unit and 4 lanes per IFS unit (it asks
    how many). Nothing is written when an `[ifs]` or `[AFC_IFS ...]` section

@@ -322,7 +322,8 @@ write_configs() {
             [ -n "$ch" ] && UNITS=$((ch / 4))
             msg "Found a LaneTag Hub on $SERIAL ($ch channels)"
         else
-            warn "No free LaneTag Hub answered on USB: set serial: in lanetag_hub_ifs.cfg"
+            warn "No free LaneTag Hub found on USB (only ports named LaneTag Hub are asked;"
+            warn "  an ESP32-C3 hub or older firmware: tools/find_hub.py /dev/ttyACMx). Set serial: in lanetag_hub_ifs.cfg"
         fi
         sed "s|__SERIAL__|$SERIAL|" "$HERE/config/lanetag_hub_ifs.cfg" \
             > "$CONFIG/lanetag_hub_ifs.cfg"
