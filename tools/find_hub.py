@@ -47,6 +47,8 @@ def open_devices(proc="/proc"):
     return found
 
 
+# Keep in step with HUB_PRODUCT in lanetag-klipper
+# python/lanetag/readers/detect.py: its reader search skips this name.
 HUB_PRODUCT = "lanetag hub"
 
 
