@@ -13,7 +13,8 @@
 #   2. links ifs.py (and AFC_IFS.py, with AFC) into Klipper's extras,
 #   3. writes lanetag_hub_ifs.cfg (and AFC/AFC_IFS_hub.cfg) unless an
 #      [ifs] section exists, with the hub's port when it finds a hub,
-#   4. adds the include to printer.cfg and an update entry to moonraker.conf.
+#   4. adds the include to printer.cfg and an update entry to moonraker.conf
+#      (user.moonraker.conf where there is one).
 # Files it wrote are yours: running it again never overwrites them.
 #
 # -y answers every question with its default (yes).
@@ -372,7 +373,11 @@ write_configs() {
 moonraker_entry() {
     MR="$CONFIG/moonraker.conf"
     [ -f "$MR" ] || return 0
-    grep -q '^\[update_manager lanetag-hub-klipper\]' "$MR" && return 0
+    # Already in moonraker.conf or a file it includes (DeltaKit moves it to
+    # user.moonraker.conf); a second copy in one file stops Moonraker.
+    grep -qs '^\[update_manager lanetag-hub-klipper\]' "$CONFIG"/*.conf && return 0
+    # The owner's settings file, where there is one (DeltaKit, Zmod's name).
+    [ -f "$CONFIG/user.moonraker.conf" ] && MR="$CONFIG/user.moonraker.conf"
     ask "Add lanetag-hub-klipper to Moonraker's update manager?" || return 0
     cp -p "$MR" "$MR.before-lanetag-hub-klipper"
     cat >> "$MR" <<EOF

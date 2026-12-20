@@ -101,7 +101,7 @@ What it does, asking first where it changes your files:
    **`AFC/AFC_IFS_hub.cfg`**: the IFS unit and 4 lanes per IFS unit (it asks
    how many). Nothing is written when an `[ifs]` or `[AFC_IFS ...]` section
    exists already. Files it wrote are yours; it never overwrites them.
-4. Adds `[update_manager lanetag-hub-klipper]` to `moonraker.conf`.
+4. Adds `[update_manager lanetag-hub-klipper]` to `user.moonraker.conf` where there is one (DeltaKit), else to `moonraker.conf`, unless one of them has it.
 
 Then set `head_sensor:` in `[ifs]` (and in `[AFC_IFS IFS]`) to your toolhead
 filament sensor and restart Klipper. `IFS_STATUS` shows the IFS; with AFC,
