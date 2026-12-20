@@ -5,6 +5,10 @@
 
 # LaneTag Hub for Klipper
 
+> **Parts:** the printers, boards, readers and other gear that go with this project are listed at [projects.die-hard.net/gear](https://projects.die-hard.net/gear) (Amazon affiliate links).
+
+> **Part of the LaneTag family:** see how the readers, plugins, hub and OrcaSlicer plugin work together at [projects.die-hard.net/lanetag](https://projects.die-hard.net/lanetag).
+
 The Klipper side of [LaneTag Hub](https://github.com/DIEHARDave/lanetag-hub):
 two to four Flashforge IFS units (AD5X filament systems) as one IFS with 8,
 12 or 16 lanes, on any Klipper printer. It also works for **one IFS without a
@@ -16,7 +20,7 @@ hub**.
 - **`AFC_IFS.py`**, the IFS as a unit of
   [AFC](https://github.com/AFCProject/AFC-Klipper-Add-On), for AFC's panels,
   tool changes, spool tracking and runout. AFC has no IFS unit of its own
-  yet; the same file is in zmod_afc_full and KILN_AFC.
+  yet; the same file is in zmod_afc_full and afc-kiln.
 - **`install.sh`**, which sets it up, runs AFC's own installer when you want
   AFC, and finds the hub on USB by itself.
 
@@ -60,7 +64,7 @@ to set that plugin up instead, then says what it did:
 | System | Plugin it sets up |
 |---|---|
 | Zmod (AD5X, Creator 5) | [zmod_afc_full](https://github.com/DIEHARDave/zmod_afc_full) (update entry, `ENABLE_PLUGIN`; reboot afterwards) |
-| Kiln OS | [KILN_AFC](https://github.com/DIEHARDave/afc-kiln) (clone into `/data/ad5x/plugins/afc`, `ENABLE_PLUGIN`) |
+| Kiln OS | [afc-kiln](https://github.com/DIEHARDave/afc-kiln) (clone into `/data/ad5x/plugins/afc`, `ENABLE_PLUGIN`) |
 
 On Kiln, a hub with more than one IFS shows as 4 lanes until Kiln's own
 `ifs.py` takes more than 4 channels.
@@ -181,7 +185,7 @@ changes `ifs.py` or `AFC_IFS.py`, restart the Klipper service (not only
 DIEHARDave/kiln-os, branch `ifs-switch-sensor`: Kiln OS v1.2.1's module with
 more than four channels and `head_sensor` taking a Klipper filament sensor
 (both offered to Kiln OS). `AFC_IFS.py` is AFC's IFS unit, the same file as
-in zmod_afc_full and KILN_AFC (it follows AFC v1.3.0); this repo is its home
+in zmod_afc_full and afc-kiln (it follows AFC v1.3.0); this repo is its home
 until AFC takes it. Everything here is under the GNU GPLv3 (`LICENSE`). The logo
 (`docs/logo/make_logo.py`, from LaneTag Hub's) uses Poppins Bold (SIL OFL),
 converted to outlines.
