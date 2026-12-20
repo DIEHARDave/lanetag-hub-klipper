@@ -297,5 +297,121 @@ class PromptTest(unittest.TestCase):
         self.assertIn("AFC_IFS_hub.cfg", gcmd.info[0])
 
 
+
+class ZmodApplierTest(PromptTest):
+    """Zmod: the backend saves afc_lanes and restarts; no file is touched."""
+
+    def unit(self):
+        unit, hl = super().unit()
+        applied = self.applied = []
+
+        class Backend:
+            def apply_lane_count(self, count):
+                applied.append(count)
+                return "afc_lanes = %d" % count
+        unit.backend = Backend()
+        return unit, hl
+
+    def test_prompt_after_delay_then_update(self):
+        unit, hl = self.unit()
+        hl.update(attached(unit, 4), 4, 0)
+        self.now[0] += 301
+        hl.update(attached(unit, 4), 4, 0)
+        raw = "\n".join(unit.gcode.raw)
+        self.assertIn("Update AFC's lane list to 4 lanes and restart Klipper?", raw)
+        self.assertIn("HUB_LANES UNIT=IFS COUNT=4", raw)
+        with open(self.cfg) as f:
+            before = f.read()
+        gcmd = GCmd(COUNT=4)
+        unit.gcode.mux[("HUB_LANES", "IFS")](gcmd)
+        self.assertEqual(self.applied, [4])
+        self.assertIn("afc_lanes = 4", gcmd.info[0])
+        with open(self.cfg) as f:
+            self.assertEqual(f.read(), before)
+
+    def test_status_without_count(self):
+        unit, hl = self.unit()
+        gcmd = GCmd()
+        unit.gcode.mux[("HUB_LANES", "IFS")](gcmd)
+        self.assertIn("saves afc_lanes", gcmd.info[0])
+
+
+def load_afc_ifs():
+    """AFC_IFS.py with fakes of the AFC modules it imports."""
+    import types
+    extras = types.ModuleType("extras")
+    extras.__path__ = []
+    fakes = {"extras": extras}
+    utils = types.ModuleType("extras.AFC_utils")
+    utils.ERROR_STR = "{import_lib}: {trace}"
+    lane = types.ModuleType("extras.AFC_lane")
+    lane.AFCLaneState = type("AFCLaneState", (), {})
+    lane.ONLY_LOAD_TYPES, lane.EXCLUDE_TYPES = [], []
+    unit = types.ModuleType("extras.AFC_unit")
+    unit.afcUnit = type("afcUnit", (), {})
+    unit.SENSORLESS_UNITS = []
+    fakes.update({"extras.AFC_utils": utils, "extras.AFC_lane": lane,
+                  "extras.AFC_unit": unit})
+    saved = {k: sys.modules.get(k) for k in fakes}
+    sys.modules.update(fakes)
+    try:
+        import importlib.util
+        path = os.path.join(os.path.dirname(__file__), "..", "AFC_IFS.py")
+        spec = importlib.util.spec_from_file_location("AFC_IFS_under_test", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+
+
+class ZmodSaveSlotCountTest(unittest.TestCase):
+    def backend(self, reply, saved, hub_lanes=True):
+        mod = load_afc_ifs()
+        b = mod.ZmodBackend.__new__(mod.ZmodBackend)
+        b.saw_channel_count = False
+        b.slot_count = 0
+        runs = self.runs = []
+        b.zifs = type("Z", (), {"ifs_data": type("D", (), {"lastResponseRaw": reply})()})()
+        b.save_variables = type("V", (), {"allVariables": {"afc_lanes": saved}})()
+
+        class Unit:
+            def run_later(self, script):
+                runs.append(script)
+
+            def lane_for_slot(self, slot):
+                return object()
+        b.unit = Unit()
+        b.unit.hub_lanes = object() if hub_lanes else None
+        b.unit.logger = Logger()
+        return b
+
+    def test_drop_is_not_saved_with_hub_lanes(self):
+        b = self.backend("ok channel_count: 4", 8)
+        b.save_slot_count({})
+        self.assertEqual(self.runs, [])
+        self.assertEqual(b.slot_count, 4)
+
+    def test_drop_saved_without_hub_lanes(self):
+        b = self.backend("ok channel_count: 4", 8, hub_lanes=False)
+        b.save_slot_count({})
+        self.assertEqual(self.runs, ["SAVE_VARIABLE VARIABLE=afc_lanes VALUE=4"])
+
+    def test_rise_is_saved(self):
+        b = self.backend("ok channel_count: 12", 8)
+        b.save_slot_count({})
+        self.assertEqual(self.runs, ["SAVE_VARIABLE VARIABLE=afc_lanes VALUE=12"])
+
+    def test_reported_slots_and_min_lanes(self):
+        b = self.backend("ok channel_count: 8", 8)
+        self.assertEqual(b.reported_slots(), 8)
+        self.assertEqual(b.min_lanes, 4)
+        self.assertIsNone(self.backend("ok", 4).reported_slots())
+
+
 if __name__ == "__main__":
     unittest.main()

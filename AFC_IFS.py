@@ -280,6 +280,9 @@ class IFSBackend:
         Keep the firmware's own runout refill from acting while AFC changes lanes.
         """
 
+    # Fewest lanes the firmware's config has (Zmod: lane1-lane4 always)
+    min_lanes = 0
+
     def eject_in_print(self, slot: int) -> Tuple[bool, str]:
         """
         Eject an idle slot from a reactor callback while a print runs.
@@ -326,6 +329,8 @@ class ZmodBackend(IFSBackend):
     afc_runout = False
     # Zmod heats for the slot's material and leaves the nozzle hot
     keep_temp = True
+    # zmod_afc_full writes lane1-lane4 always, lane5.. from afc_lanes
+    min_lanes = 4
 
     def __init__(self, unit: afcIFS):
         """
@@ -346,6 +351,7 @@ class ZmodBackend(IFSBackend):
         self.seeded = False
         self.runout_tool: Optional[int] = None
         self.slot_count = 0
+        self.saw_channel_count = False
 
     def connect(self) -> None:
         """
@@ -433,7 +439,35 @@ class ZmodBackend(IFSBackend):
         # FFMInfo's channel stays set after an unload: only trust it with the sensor
         return {"connected": connected, "busy": False, "slots": slots,
                 "head_slot": channel if head else 0, "head_sensor": head,
-                "channel": channel}
+                "channel": channel, "slot_count": self.reported_slots()}
+
+    def reported_slots(self) -> Optional[int]:
+        """
+        The `channel_count` an IFS Jacker or LaneTag Hub reports in the IFS
+        status (F13), None from a plain IFS.
+
+        :return Optional[int]: Slot count
+        """
+        ifs_data = getattr(self.zifs, "ifs_data", None)
+        match = re.search(r"channel_count:\s*(\d+)", getattr(ifs_data, "lastResponseRaw", "") or "")
+        return max(0, min(MAX_SLOTS, int(match.group(1)))) if match else None
+
+    def apply_lane_count(self, count: int) -> str:
+        """
+        HUB_LANES COUNT=: save afc_lanes and restart Klipper. zmod_afc_full
+        writes the lanes from afc_lanes as Klipper starts and restarts once
+        more by itself to load them.
+
+        :param count: Lanes to have
+        :return str: What was done
+        """
+        unit = self.unit
+        count = max(count, self.min_lanes)
+        unit.gcode.run_script_from_command(f"SAVE_VARIABLE VARIABLE=afc_lanes VALUE={count}")
+        unit.reactor.register_callback(lambda e: unit.gcode.run_script("RESTART"),
+                                       unit.reactor.monotonic() + 1.)
+        return (f"afc_lanes = {count}. Restarting Klipper: Zmod AFC Full writes the lanes"
+                f" and restarts once more by itself.")
 
     def zmod_type(self, mat: str) -> Optional[str]:
         """
@@ -501,26 +535,42 @@ class ZmodBackend(IFSBackend):
         which creates lane5-laneN for an IFS Jacker at the next boot, and say
         once when the IFS has more slots than AFC has lanes.
 
-        The count is the Jacker's `channel_count` from the IFS status, else
-        the slots zmod_color reports.
+        The count is the `channel_count` an IFS Jacker or LaneTag Hub reports
+        in the IFS status. A plain IFS reports none: it has 4 slots, at most.
+        zmod_color's slots can't be trusted above 4: zmod_afc_full sets its
+        color_limit from afc_lanes, so a saved 8 would keep itself at 8 after
+        the Jacker or Hub is gone. Once a channel_count was seen, a status
+        without one changes nothing, so the count doesn't flip between them.
 
         :param st: Current status
         """
         count = 0
-        ifs_data = getattr(self.zifs, "ifs_data", None)
-        match = re.search(r"channel_count:\s*(\d+)", getattr(ifs_data, "lastResponseRaw", "") or "")
-        if match:
-            count = int(match.group(1))
+        reported = self.reported_slots()
+        if reported is not None:
+            count = reported
+            self.saw_channel_count = True
+        elif self.saw_channel_count:
+            return
         else:
-            count = len(st.get("slots") or {})
+            count = min(len(st.get("slots") or {}), 4)
         count = max(0, min(MAX_SLOTS, count))
         if (not count
             or count == self.slot_count):
             return
         self.slot_count = count
         unit = self.unit
+        saved = None
+        if self.save_variables is not None:
+            saved = self.save_variables.allVariables.get("afc_lanes")
+        # Fewer slots from a Hub or Jacker can be a unit switched off for a
+        # while: the lanes stay until HUB_LANES (its prompt) says otherwise
+        if (reported is not None
+            and unit.hub_lanes is not None
+            and isinstance(saved, int)
+            and count < saved):
+            return
         if (self.save_variables is not None
-            and self.save_variables.allVariables.get("afc_lanes") != count):
+            and saved != count):
             unit.run_later(f"SAVE_VARIABLE VARIABLE=afc_lanes VALUE={count}")
         missing = [s for s in range(1, count + 1) if unit.lane_for_slot(s) is None]
         if missing:
@@ -1943,7 +1993,8 @@ class afcIFS(afcUnit):
         if (self.hub_lanes is not None
             and count):
             self.hub_lanes.update({name: self.slots_by_lane[name] <= count
-                                   for name in self.lanes}, count, eventtime)
+                                   for name in self.lanes},
+                                  max(count, self.backend.min_lanes), eventtime)
         self.sync_tool(st.get("head_slot") or 0)
         self.backend.late_poll(st, eventtime)
         if self.sync_materials:

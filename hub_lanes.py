@@ -14,6 +14,9 @@
 #   restart Klipper. Only the block between the two LANES_BEGIN / LANES_END
 #   marker lines (install.sh writes them) is rewritten; kept lanes keep
 #   their text. Without the markers the prompt only says what to change.
+#   A unit whose firmware writes the lanes itself (Zmod: zmod_afc_full
+#   from afc_lanes) has a backend with apply_lane_count(count), used
+#   instead of the rewrite.
 #
 # Copyright (C) 2026 DIEHARDave
 # This file may be distributed under the terms of the GNU GPLv3 license.
@@ -283,17 +286,23 @@ class HubLanes:
         return ("The hub has %d lanes now; AFC has %d (no lane for %s yet)."
                 % (count, have, lane_names(range(have + 1, count + 1))))
 
+    def _applier(self):
+        """The backend's apply_lane_count (Zmod), None for the block rewrite."""
+        fn = getattr(getattr(self.unit, "backend", None), "apply_lane_count", None)
+        return fn if callable(fn) else None
+
     def _respond(self, msg):
         self.unit.gcode.respond_raw("// action:" + msg)
 
     def _show_prompt(self, count):
         unit = self.unit.name
-        path = self._config_file()
+        path = None if self._applier() else self._config_file()
         self._respond("prompt_begin LaneTag Hub lanes")
         self._respond("prompt_text " + self.describe(count))
-        if path:
-            self._respond("prompt_text Update AFC's lane list to %d lanes (%s) and "
-                          "restart Klipper?" % (count, os.path.basename(path)))
+        if path or self._applier():
+            self._respond("prompt_text Update AFC's lane list to %d lanes%s and "
+                          "restart Klipper?" % (count, " (%s)" % os.path.basename(path)
+                                                if path else ""))
             self._respond("prompt_footer_button Not now|HUB_LANES UNIT=%s DISMISS=1|secondary"
                           % unit)
             self._respond("prompt_footer_button Update and restart|HUB_LANES UNIT=%s COUNT=%d|primary"
@@ -335,13 +344,21 @@ class HubLanes:
             if self.detached:
                 msg.append("Not on the hub now: " + ", ".join(sorted(self.detached)))
             path = self._config_file()
-            msg.append("Lane block: %s" % path if path else
-                       "No lane block (%s ... %s) in the config: HUB_LANES COUNT= "
-                       "can't rewrite the lanes." % (LANES_BEGIN, LANES_END))
+            if self._applier():
+                msg.append("COUNT= saves afc_lanes and restarts Klipper")
+            else:
+                msg.append("Lane block: %s" % path if path else
+                           "No lane block (%s ... %s) in the config: HUB_LANES COUNT= "
+                           "can't rewrite the lanes." % (LANES_BEGIN, LANES_END))
             gcmd.respond_info("\n".join(msg))
             return
         if not self.idle():
             raise gcmd.error("HUB_LANES: not while printing or while AFC is busy")
+        apply = self._applier()
+        if apply:
+            self._close_prompt()
+            gcmd.respond_info("HUB_LANES: " + apply(count))
+            return
         path = self._config_file()
         if not path:
             raise gcmd.error("HUB_LANES: no lane block (%s) in the config: change the "
