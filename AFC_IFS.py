@@ -53,6 +53,30 @@ except:
     error_str = ERROR_STR.format(import_lib="AFC_lane", trace=traceback.format_exc())
     raise error(error_str)
 
+def load_hub_lanes() -> Any:
+    """
+    HubLanes from lanetag-hub-klipper's hub_lanes.py (lanes the hub doesn't
+    have now): linked into extras, or next to the real AFC_IFS.py when this
+    file is a link into that plugin. None without it (Zmod's and Kiln's
+    copies of this file).
+    """
+    try:
+        from extras.hub_lanes import HubLanes
+        return HubLanes
+    except Exception:
+        pass
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "hub_lanes.py")
+    if not os.path.exists(path):
+        return None
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("hub_lanes", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod.HubLanes
+    except Exception:
+        return None
+
 try: import extras.AFC_unit as afc_unit_module
 except:
     error_str = ERROR_STR.format(import_lib="AFC_unit", trace=traceback.format_exc())
@@ -954,7 +978,10 @@ class KilnBackend(IFSBackend):
                 head = None
         return {"connected": bool(st.get("connected")), "busy": bool(st.get("busy")),
                 "slots": slots, "head_slot": int(st.get("channel") or 0),
-                "head_sensor": head, "tool_map": st.get("tool_map")}
+                "head_sensor": head, "tool_map": st.get("tool_map"),
+                # Slots a LaneTag Hub (or IFS Jacker) reports now, None for a
+                # plain IFS
+                "slot_count": st.get("board_channels")}
 
     def push_material(self, lane: AFCLane, slot: int, mtype: str,
                       color: str) -> Optional[Material]:
@@ -1338,6 +1365,10 @@ class afcIFS(afcUnit):
             error_str = f"[AFC_IFS {self.name}]: firmware must be auto, {', '.join(BACKENDS)}"
             raise error(error_str)
         self.poll_interval = config.getfloat("poll_interval", 1.0, minval=0.2)
+        # Lanes past the slots a LaneTag Hub reports now (hub_lanes.py):
+        # lane_data dropped live, HUB_LANES prompt (lanes_prompt_delay)
+        hub_lanes = load_hub_lanes()
+        self.hub_lanes: Any = hub_lanes(self, config, "AFC_IFS") if hub_lanes else None
         # Readings a slot must hold before AFC hears of a change
         self.stable_polls = config.getint("stable_polls", 3, minval=1)
         self.empty_polls: Optional[int] = config.getint("empty_polls", None, minval=1)
@@ -1857,6 +1888,9 @@ class afcIFS(afcUnit):
 
         :param lane: Lane
         """
+        if (self.hub_lanes is not None
+            and self.hub_lanes.is_detached(lane)):
+            return
         if getattr(self.afc, "moonraker", None) is not None:
             lane.send_lane_data()
 
@@ -1905,6 +1939,11 @@ class afcIFS(afcUnit):
         for lane in self.lanes.values():
             present = bool(slots.get(self.slot_of(lane), {}).get("present"))
             self.poll_lane(lane, present, eventtime)
+        count = st.get("slot_count")
+        if (self.hub_lanes is not None
+            and count):
+            self.hub_lanes.update({name: self.slots_by_lane[name] <= count
+                                   for name in self.lanes}, count, eventtime)
         self.sync_tool(st.get("head_slot") or 0)
         self.backend.late_poll(st, eventtime)
         if self.sync_materials:

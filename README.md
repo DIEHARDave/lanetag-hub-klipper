@@ -146,6 +146,28 @@ lanes merging at different points, enter the longest. Every swap moves the
 strand that far both ways, so a splitter near the toolhead makes swaps much
 faster.
 
+## When the number of lanes changes
+
+AFC's lanes are config, so they stay when an IFS unit behind the hub is
+unplugged, switched off or added. `hub_lanes.py` keeps AFC in step:
+
+- At once: a lane the hub doesn't have now is taken out of Moonraker's
+  `lane_data` (screens, slicers and PrintWarden stop offering it) and is not
+  written there again until it is back. The AFC panel still lists it, empty.
+- When the hub's count stays different from AFC's lanes for 5 minutes while
+  the printer is idle, a prompt offers to update AFC's lane list and restart
+  Klipper. "Not now" hides it until the count changes again.
+
+`HUB_LANES UNIT=IFS` shows the hub's lanes against AFC's;
+`HUB_LANES UNIT=IFS COUNT=8` rewrites the lane list to 8 lanes and restarts
+Klipper (native protocol: `UNIT=Hub`). It rewrites only the block between
+the `# --- LaneTag Hub lanes ...` and `# --- end of LaneTag Hub lanes ---`
+lines that install.sh writes (kept lanes keep their own options; the old
+file is saved as `<file>.before-hub-lanes`). A config written before those
+lines existed has no block: add them around your `[AFC_lane ...]` sections,
+or change the lanes by hand. `lanes_prompt_delay: 0` in the unit's section
+turns the prompt off.
+
 ## Updates
 
 Through Moonraker's update manager (Mainsail/Fluidd), on the `stable`

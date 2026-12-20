@@ -18,7 +18,7 @@ if [ -z "$KLIPPER" ]; then
 fi
 [ -n "$KLIPPER" ] && [ -d "$KLIPPER/klippy/extras" ] || {
     echo "no Klipper found; give its folder with -k" >&2; exit 1; }
-for f in ifs.py AFC_IFS.py lanetag_hub.py AFC_LaneTagHub.py; do
+for f in ifs.py AFC_IFS.py lanetag_hub.py AFC_LaneTagHub.py hub_lanes.py; do
     dst="$KLIPPER/klippy/extras/$f"
     if [ -L "$dst" ] && [ "$(readlink "$dst")" = "$HERE/$f" ]; then
         rm -f "$dst"

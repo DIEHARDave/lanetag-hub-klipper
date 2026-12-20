@@ -304,6 +304,30 @@ def rig(sensor_at=800., opts=None, gears_at=None):
 
 
 class Unit(unittest.TestCase):
+    def test_lane_of_offline_unit_leaves_lane_data(self):
+        unit, hub, afc, lane, path = rig()
+        units = {1: {"lanes": "1-4", "online": 1}, 2: {"lanes": "5-8", "online": 0}}
+        hub.proto = types.SimpleNamespace(units=units)
+        hub.unit_of = lambda n: next((u for u in units.values()
+                                      if int(u["lanes"][0]) <= n <= int(u["lanes"][-1])), None)
+        removed = []
+        afc.lanes = unit.lanes
+        afc.moonraker = types.SimpleNamespace(
+            remove_database_entry=lambda ns, key: removed.append(key))
+        lane.map = ["T4"]
+        self.assertIsNotNone(unit.hub_lanes)
+        unit.update_hub_lanes(0.)
+        self.assertEqual(removed, ["T4"])
+        self.assertEqual(unit.get_status()["lanes_not_on_hub"], ["lane5"])
+        sent = []
+        lane.send_lane_data = lambda: sent.append(1)
+        unit.send_lane_data(lane)                   # detached: not written
+        self.assertEqual(sent, [])
+        units[2]["online"] = 1
+        unit.update_hub_lanes(0.)
+        self.assertEqual(sent, [1])
+        self.assertEqual(unit.get_status()["lanes_not_on_hub"], [])
+
     def test_types_registered(self):
         self.assertIn("LaneTagHub", lane_mod.ONLY_LOAD_TYPES)
         self.assertIn("LaneTagHub", unit_mod.SENSORLESS_UNITS)

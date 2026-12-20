@@ -64,6 +64,29 @@ try: from extras.lanetag_hub import HubError
 except:
     raise error(ERROR_STR.format(import_lib="lanetag_hub", trace=traceback.format_exc()))
 
+
+
+def load_hub_lanes() -> Any:
+    """HubLanes from hub_lanes.py: linked into extras, or next to the real
+    AFC_LaneTagHub.py (this file is a link into the plugin)."""
+    try:
+        from extras.hub_lanes import HubLanes
+        return HubLanes
+    except Exception:
+        pass
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "hub_lanes.py")
+    if not os.path.exists(path):
+        return None
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("hub_lanes", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod.HubLanes
+    except Exception:
+        return None
+
+
 HUB_TYPE = "LaneTagHub"
 MAX_LANES = 16
 CONNECT_WAIT = 30.0     # seconds PREP waits for the hub
@@ -149,6 +172,10 @@ class afcLaneTagHub(afcUnit):
             "HUB_CALIBRATE_LANE", self.cmd_HUB_CALIBRATE_LANE,
             desc="LaneTag Hub: unload a loaded lane and measure its path "
                  "(suggests load_length_<n> / unload_length_<n>)")
+        # Lanes of units that are offline or gone (hub_lanes.py): lane_data
+        # dropped live, HUB_LANES prompt (lanes_prompt_delay)
+        hub_lanes = load_hub_lanes()
+        self.hub_lanes: Any = hub_lanes(self, config, "AFC_LaneTagHub") if hub_lanes else None
         self.prepare_varfile(config)
 
     def prepare_varfile(self, config: ConfigWrapper) -> None:
@@ -214,6 +241,8 @@ class afcLaneTagHub(afcUnit):
         lane._load_state = False
 
     def send_lane_data(self, lane: AFCLane) -> None:
+        if self.hub_lanes is not None and self.hub_lanes.is_detached(lane):
+            return
         if getattr(self.afc, "moonraker", None) is not None:
             lane.send_lane_data()
 
@@ -235,7 +264,36 @@ class afcLaneTagHub(afcUnit):
             present = self.link.lane_present(self.hub_lane(lane))
             if present is not None:
                 self.poll_lane(lane, present, eventtime)
+        if self.hub_lanes is not None:
+            self.update_hub_lanes(eventtime)
         return wake
+
+    def online_lanes(self) -> Optional[int]:
+        """Highest hub lane of a unit that is online now, None before the
+        hub has reported its units."""
+        units = getattr(getattr(self.link, "proto", None), "units", None)
+        if not units:
+            return None
+        top = 0
+        for f in units.values():
+            if not f.get("online"):
+                continue
+            first, _, last = str(f.get("lanes", "")).partition("-")
+            try:
+                top = max(top, int(last or first))
+            except ValueError:
+                continue
+        return top
+
+    def update_hub_lanes(self, eventtime: float) -> None:
+        count = self.online_lanes()
+        if count is None:
+            return
+        attached = {}
+        for lane in self.lanes.values():
+            u = self.link.unit_of(self.hub_lane(lane))
+            attached[lane.name] = bool(u and u.get("online"))
+        self.hub_lanes.update(attached, count or None, eventtime)
 
     def poll_lane(self, lane: AFCLane, present: bool, eventtime: float) -> None:
         """Debounce a lane reading and hand a change to AFC."""
@@ -664,6 +722,8 @@ class afcLaneTagHub(afcUnit):
     def get_status(self, eventtime: Optional[float] = None) -> Dict[str, Any]:
         st = super().get_status(eventtime)
         st["hub_connected"] = self.connected()
+        if self.hub_lanes is not None:
+            st["lanes_not_on_hub"] = sorted(self.hub_lanes.detached)
         return st
 
 

@@ -401,6 +401,9 @@ install_klipper() {
         # AFC unit for the native protocol: linked, not set up
         # (config/AFC_LaneTagHub.cfg)
         link AFC_LaneTagHub.py || note "AFC_LaneTagHub.py not linked."
+        # Both units' lane-count follow-up (HUB_LANES); they also find it
+        # next to themselves without this link
+        link hub_lanes.py || note "hub_lanes.py not linked."
     fi
     write_configs
     moonraker_entry
